@@ -19,14 +19,15 @@
         auto warm=glfwGetTime();while(glfwGetTime()-warm<6){w.updateStreaming(g.player_->cameraPosition(),rd);g.renderFrame(0);}
         for(int step=0;step<360;++step){g.timing_.previousFrame=glfwGetTime();g.updateSimulation(1.f/60);g.renderFrame(1.f/60);}
         g.pollSave(true);g.timing_.lastSave=glfwGetTime()+100000;
-        std::ofstream csv(out/"frames.csv");csv<<"frame,phase,wall_ms,work_ms,simulation_ms,npc_ai_last_tick_ms,gpu_ms,loaded,triangles,ram_mb,nodes_last_tick,queries_last_tick,visible_entity_parts\n";
+        std::ofstream csv(out/"frames.csv");csv<<"frame,phase,wall_ms,work_ms,simulation_ms,npc_ai_last_tick_ms,gpu_ms,loaded,triangles,ram_mb,nodes_last_tick,queries_last_tick,visible_entity_parts,input_ms,render_ms,pre_swap_ms\n";
         GLuint queries[16]{};bool pending[16]{};glGenQueries(16,queries);unsigned frame=0;auto start=glfwGetTime(),previous=start;
         const unsigned totalFrames=std::max(4U,unsigned(duration*fps));
         HANDLE frameTimer=CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_ALL_ACCESS);
         if(!frameTimer)frameTimer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
         while(frame<totalFrames){auto begin=glfwGetTime();const int phase=std::min(3,int(frame*4/totalFrames));g.timing_.worldTime=phase==1?800:phase==3?520:100;
             if(phase==2)g.weather_->set(WeatherType::Rain,3600);else g.weather_->set(WeatherType::Clear,3600);
-            glfwPollEvents();g.timing_.previousFrame=begin;auto update=glfwGetTime();g.updateSimulation(1.f/fps);auto simulation=(glfwGetTime()-update)*1000;
+            const auto inputStart=glfwGetTime();g.input_.pollEvents();const auto update=glfwGetTime();
+            g.timing_.previousFrame=begin;g.updateSimulation(1.f/fps);auto simulation=(glfwGetTime()-update)*1000;
             double gpu=-1;auto q=frame%16;if(pending[q]){GLint ready=0;glGetQueryObjectiv(queries[q],GL_QUERY_RESULT_AVAILABLE,&ready);if(ready){GLuint64 ns=0;glGetQueryObjectui64v(queries[q],GL_QUERY_RESULT,&ns);gpu=ns/1e6;pending[q]=false;}}
             bool issue=!pending[q];if(issue)glBeginQuery(GL_TIME_ELAPSED,queries[q]);
 #ifdef VILLAGE_NEW_BUILD
@@ -37,8 +38,8 @@
             if(phase==3&&g.ui_.state()!=GameState::Inventory)g.ui_.openInventory();
 #endif
             // End the timing query inside renderFrame, before SwapBuffers.
-            g.optimizationGpuQueryActive_=issue;g.renderFrame(1.f/fps);if(issue)pending[q]=true;
-            auto work=(glfwGetTime()-begin)*1000;PROCESS_MEMORY_COUNTERS mem{};GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof(mem));
+            const auto draw=glfwGetTime();g.optimizationGpuQueryActive_=issue;g.renderFrame(1.f/fps);if(issue)pending[q]=true;
+            const auto rendered=glfwGetTime();auto work=(rendered-begin)*1000;PROCESS_MEMORY_COUNTERS mem{};GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof(mem));
             unsigned nodes=0,searches=0;
 #ifdef VILLAGE_NEW_BUILD
             nodes=g.survival_->villageNodesLastTick_;searches=g.survival_->villageQueriesLastTick_;if(nodes>512||searches>2)throw std::runtime_error("Unbounded village pathfinding");
@@ -46,7 +47,7 @@
             const auto target=begin+1.0/fps;double remaining=target-glfwGetTime();
             if(remaining>0&&frameTimer){LARGE_INTEGER due;due.QuadPart=-std::max(1LL,static_cast<long long>(remaining*1e7));if(SetWaitableTimer(frameTimer,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(frameTimer,2000);}
             while(glfwGetTime()<target)std::this_thread::yield();auto end=glfwGetTime();
-            csv<<frame++<<','<<phase<<','<<(end-previous)*1000<<','<<work<<','<<simulation<<','<<g.survival_->aiMilliseconds_<<','<<gpu<<','<<w.loadedChunkCount()<<','<<w.renderedTriangleCount()<<','<<mem.WorkingSetSize/1048576.0<<','<<nodes<<','<<searches<<','<<g.renderer_->visibleEntityCount()<<'\n';previous=end;
+            csv<<frame++<<','<<phase<<','<<(end-previous)*1000<<','<<work<<','<<simulation<<','<<g.survival_->aiMilliseconds_<<','<<gpu<<','<<w.loadedChunkCount()<<','<<w.renderedTriangleCount()<<','<<mem.WorkingSetSize/1048576.0<<','<<nodes<<','<<searches<<','<<g.renderer_->visibleEntityCount()<<','<<(update-inputStart)*1000<<','<<(rendered-draw)*1000<<','<<g.timing_.streamingWorkMilliseconds<<'\n';previous=end;
         }
         if(frameTimer)CloseHandle(frameTimer);
         glDeleteQueries(16,queries);

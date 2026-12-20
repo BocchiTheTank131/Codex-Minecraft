@@ -517,7 +517,6 @@ constexpr const char* BillboardFragmentShader = R"GLSL(
 #version 330 core
 in vec2 vUv;
 uniform sampler2D uSprite;
-uniform float uLight;
 uniform float uHurt;
 uniform float uOpacity;uniform vec2 uVisualLight;
 in vec3 vPosition;uniform vec3 uCameraPosition;uniform vec3 uSunDirection;uniform float uDaylight;uniform vec4 uWeather;uniform float uBrightness;uniform float uFogFar;uniform float uUnderwaterBlend;uniform int uEffectQuality;uniform bool uFullbright;
@@ -567,6 +566,11 @@ struct ParticleVertex {
 struct EntityVertex {
     glm::vec3 position;
     glm::vec3 normal;
+};
+struct EntityInstance {
+    glm::mat4 model;
+    glm::vec3 color;
+    glm::vec2 light;
 };
 
 struct CelestialState {
@@ -880,14 +884,26 @@ Renderer::ProgramUniforms Renderer::cacheUniforms(GLuint program) {
 }
 
 Renderer::Renderer() {
-    textGeometry_ = std::make_unique<TextGeometryCache>();
-    auto makeProgram = [&](const char* vs, const char* fs) {
-        GLuint v = compileShader(GL_VERTEX_SHADER, vs), f = compileShader(GL_FRAGMENT_SHADER, fs);
-        GLuint p = linkProgram(v, f);
-        glDeleteShader(v);
-        glDeleteShader(f);
-        return p;
+    try {
+        initializeResources();
+    } catch (...) {
+        releaseResources();
+        throw;
+    }
+}
+
+GLuint Renderer::makeProgram(const char* vs, const char* fs) {
+    struct Shader {
+        GLuint handle;
+        ~Shader() { glDeleteShader(handle); }
     };
+    const Shader vertex{compileShader(GL_VERTEX_SHADER, vs)};
+    const Shader fragment{compileShader(GL_FRAGMENT_SHADER, fs)};
+    return linkProgram(vertex.handle, fragment.handle);
+}
+
+void Renderer::initializeResources() {
+    textGeometry_ = std::make_unique<TextGeometryCache>();
     occlusion_=std::make_unique<TerrainOcclusion>();
     worldProgram_ = makeProgram(WorldVertexShader, WorldFragmentShader);
     glUseProgram(worldProgram_);
@@ -1024,6 +1040,9 @@ Renderer::Renderer() {
                           GL_FALSE,
                           sizeof(ParticleVertex),
                           reinterpret_cast<void*>(offsetof(ParticleVertex, color)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(ParticleVertex),
+                          reinterpret_cast<void*>(offsetof(ParticleVertex, cosmetic)));
     const glm::vec3 normals[6] = {
         {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     const glm::vec3 corners[6][4] = {
@@ -1041,6 +1060,7 @@ Renderer::Renderer() {
             cube.push_back({corners[face][index], normals[face]});
     glGenBuffers(1,&villagerInstanceVbo_);
     glGenVertexArrays(1, &entityVao_);
+    glGenVertexArrays(1, &villagerInstanceVao_);
     glGenBuffers(1, &entityVbo_);
     glBindVertexArray(entityVao_);
     glBindBuffer(GL_ARRAY_BUFFER, entityVbo_);
@@ -1048,20 +1068,31 @@ Renderer::Renderer() {
                  static_cast<GLsizeiptr>(cube.size() * sizeof(EntityVertex)),
                  cube.data(),
                  GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0,
-                          3,
-                          GL_FLOAT,
-                          GL_FALSE,
-                          sizeof(EntityVertex),
-                          reinterpret_cast<void*>(offsetof(EntityVertex, position)));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1,
-                          3,
-                          GL_FLOAT,
-                          GL_FALSE,
-                          sizeof(EntityVertex),
-                          reinterpret_cast<void*>(offsetof(EntityVertex, normal)));
+    for (GLuint vao : {entityVao_, villagerInstanceVao_}) {
+        glBindVertexArray(vao);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(EntityVertex),
+                              reinterpret_cast<void*>(offsetof(EntityVertex, position)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(EntityVertex),
+                              reinterpret_cast<void*>(offsetof(EntityVertex, normal)));
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, villagerInstanceVbo_);
+    for (GLuint column = 0; column < 4; ++column) {
+        const GLuint attribute = 2 + column;
+        glEnableVertexAttribArray(attribute);
+        glVertexAttribPointer(attribute, 4, GL_FLOAT, GL_FALSE, sizeof(EntityInstance),
+                              reinterpret_cast<void*>(offsetof(EntityInstance, model) + column * sizeof(glm::vec4)));
+        glVertexAttribDivisor(attribute, 1);
+    }
+    glEnableVertexAttribArray(6);
+    glVertexAttribPointer(6, 3, GL_FLOAT, GL_FALSE, sizeof(EntityInstance),
+                          reinterpret_cast<void*>(offsetof(EntityInstance, color)));
+    glVertexAttribDivisor(6, 1);
+    glEnableVertexAttribArray(7);
+    glVertexAttribPointer(7, 2, GL_FLOAT, GL_FALSE, sizeof(EntityInstance),
+                          reinterpret_cast<void*>(offsetof(EntityInstance, light)));
+    glVertexAttribDivisor(7, 1);
     glBindVertexArray(0);
     glGenVertexArrays(1, &itemVao_);
     glGenBuffers(1, &itemVbo_);
@@ -1075,6 +1106,10 @@ Renderer::Renderer() {
 }
 
 Renderer::~Renderer() {
+    releaseResources();
+}
+
+void Renderer::releaseResources() noexcept {
     if(mapTexture_) glDeleteTextures(1,&mapTexture_);
     if(boatTexture_) glDeleteTextures(1,&boatTexture_);
     if (hudVbo_) glDeleteBuffers(1, &hudVbo_);
@@ -1091,6 +1126,7 @@ Renderer::~Renderer() {
     if (entityVbo_)
         glDeleteBuffers(1, &entityVbo_);
     if(villagerInstanceVbo_)glDeleteBuffers(1,&villagerInstanceVbo_);
+    if(villagerInstanceVao_)glDeleteVertexArrays(1,&villagerInstanceVao_);
     if (entityVao_)
         glDeleteVertexArrays(1, &entityVao_);
     if (particleVbo_)
@@ -1725,7 +1761,6 @@ void Renderer::renderParticles(const glm::mat4& view,
                        glm::value_ptr(projection));
     glEnable(GL_PROGRAM_POINT_SIZE);
     glBindVertexArray(particleVao_);
-    glEnableVertexAttribArray(2);glVertexAttribPointer(2,1,GL_FLOAT,GL_FALSE,sizeof(ParticleVertex),reinterpret_cast<void*>(offsetof(ParticleVertex,cosmetic)));
     if(opaqueCount){glDisable(GL_BLEND);glDepthMask(GL_TRUE);glDrawArrays(GL_POINTS,0,opaqueCount);}
     if(vertices.size()>std::size_t(opaqueCount)){
         glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);
@@ -1767,9 +1802,8 @@ void Renderer::renderEntities(const std::vector<RenderCuboid>& cuboids,
     glUniform1f(entityUniforms_.fogFar,lightingWorld?visualFar_:100000);
     glUniform1i(entityUniforms_.effectQuality,effectQuality_);
     glUniform3fv(entityUniforms_.cameraPosition,1,glm::value_ptr(visibility.camera));
-    struct Instance {glm::mat4 model;glm::vec3 color;glm::vec2 light;};
-    thread_local std::vector<Instance> instances;instances.clear();
-    glUniform1i(entityUniforms_.instanced,0);
+    thread_local std::vector<EntityInstance> instances;
+    instances.clear();
     int currentWood=-1;
     // Model parts frequently share a cell. sunlightAt can inspect twelve nearby
     // cells indoors; reuse its exact result within this draw, never across frames.
@@ -1810,13 +1844,10 @@ void Renderer::renderEntities(const std::vector<RenderCuboid>& cuboids,
     glUniform1i(boatFamilyUniform_,-1);
     if(!instances.empty()){
         glUniform1i(entityUniforms_.instanced,1);
+        glBindVertexArray(villagerInstanceVao_);
         glBindBuffer(GL_ARRAY_BUFFER,villagerInstanceVbo_);
-        glBufferData(GL_ARRAY_BUFFER,GLsizeiptr(instances.size()*sizeof(Instance)),instances.data(),GL_STREAM_DRAW);
-        for(unsigned i=0;i<4;++i){glEnableVertexAttribArray(2+i);glVertexAttribPointer(2+i,4,GL_FLOAT,GL_FALSE,sizeof(Instance),reinterpret_cast<void*>(i*sizeof(glm::vec4)));glVertexAttribDivisor(2+i,1);}
-        glEnableVertexAttribArray(6);glVertexAttribPointer(6,3,GL_FLOAT,GL_FALSE,sizeof(Instance),reinterpret_cast<void*>(offsetof(Instance,color)));glVertexAttribDivisor(6,1);
-        glEnableVertexAttribArray(7);glVertexAttribPointer(7,2,GL_FLOAT,GL_FALSE,sizeof(Instance),reinterpret_cast<void*>(offsetof(Instance,light)));glVertexAttribDivisor(7,1);
+        glBufferData(GL_ARRAY_BUFFER,GLsizeiptr(instances.size()*sizeof(EntityInstance)),instances.data(),GL_STREAM_DRAW);
         glDrawArraysInstanced(GL_TRIANGLES,0,36,GLsizei(instances.size()));
-        for(unsigned i=2;i<=7;++i){glDisableVertexAttribArray(i);glVertexAttribDivisor(i,0);}
         glUniform1i(entityUniforms_.instanced,0);
     }
     glBindVertexArray(0);
@@ -1831,7 +1862,6 @@ void Renderer::renderBillboards(const std::vector<RenderBillboard>& billboards,
     const glm::mat4 inverseView = glm::inverse(view);
     const glm::vec3 cameraRight = glm::normalize(glm::vec3(
         inverseView[0][0], 0.0f, inverseView[0][2]));
-    const float daylight = celestial(worldTime).daylight*(1-.25f*weather_.x-.55f*weather_.y);
     thread_local std::vector<const RenderBillboard*> visibleStorage;
     RenderScratch<const RenderBillboard*> visibleScratch(visibleStorage, 65536);
     auto& visible = visibleScratch.get();
@@ -1880,13 +1910,9 @@ void Renderer::renderBillboards(const std::vector<RenderBillboard>& billboards,
         const int x = static_cast<int>(std::floor(sprite->feet.x));
         const int y = static_cast<int>(std::floor(sprite->feet.y + BillboardMobHeight * .5f));
         const int z = static_cast<int>(std::floor(sprite->feet.z));
-        const float sky = world.sunlightAt(x, y, z) / 15.0f * daylight;
+        const float sky = world.sunlightAt(x, y, z) / 15.0f;
         const float block = world.blockLightAt(x, y, z) / 15.0f;
-        glUniform2f(billboardUniforms_.visualLight,world.sunlightAt(x,y,z)/15.f,block);
-        const float ambient = 0.16f + std::max(sky * .70f, block * .75f);
-        const float adjusted = ambient + (brightness - .5f) * .20f;
-        glUniform1f(billboardUniforms_.light,
-                    fullbright ? 1.0f : std::clamp(adjusted, .08f, 1.0f));
+        glUniform2f(billboardUniforms_.visualLight, sky, block);
         glUniform1f(billboardUniforms_.hurt,
                     std::clamp(sprite->hurt * 4.5f, 0.0f, 1.0f));
         glUniform1f(billboardUniforms_.opacity, sprite->opacity);
@@ -3031,9 +3057,19 @@ void Renderer::renderNavigation(int width,int height,const Transportation& trave
     auto& v=navigationScratch.get();v.reserve(12000);
     auto rect=[&](float x,float y,float w,float h,glm::vec4 c){addRect(v,x,y,w,h,c,width,height);};
     auto text=[&](std::string s,float x,float y,float size=1.4f,glm::vec4 color=glm::vec4(1)){textGeometry_->appendRun(v,s,x,y,size,color,width,height);};
-    auto needle=[&](float x,float y,float angle,float length,glm::vec4 color){for(int n=0;n<int(length);++n)rect(x+std::sin(angle)*n,y-std::cos(angle)*n,3,3,color);};
-    if(travel.mounted()){rect(width*.5f-115,height-145,230,20,{0,0,0,.65f});text("BOAT  WASD / SNEAK TO EXIT",width*.5f-105,height-139,1.2f);}
-    if(compass){rect(width-95,80,68,68,{.09f,.12f,.16f,.85f});text("FWD",width-72,82,1.1f);needle(width-61,114,travel.compassAngle,24,{.95f,.2f,.16f,1});needle(width-61,114,travel.compassAngle+3.14159f,19,{.8f,.83f,.9f,1});text("SPAWN",width-83,151,1.1f);}
+    auto needle=[&](float x,float y,float angle,float length,glm::vec4 color){
+        const float dx=std::sin(angle),dy=std::cos(angle);
+        for(int n=0;n<int(length);++n)rect(x+dx*n,y-dy*n,3,3,color);
+    };
+    if(travel.mounted()){rect(width*.5f-115,float(height-145),230,20,{0,0,0,.65f});text("BOAT  WASD / SNEAK TO EXIT",width*.5f-105,float(height-139),1.2f);}
+    if(compass){
+        rect(float(width-95),80,68,68,{.09f,.12f,.16f,.85f});
+        text("FWD",float(width-72),82,1.1f);
+        const float centerX=float(width-61);
+        needle(centerX,114,travel.compassAngle,24,{.95f,.2f,.16f,1});
+        needle(centerX,114,travel.compassAngle+3.14159f,19,{.8f,.83f,.9f,1});
+        text("SPAWN",float(width-83),151,1.1f);
+    }
     if(travel.selectedWaypoint>=0){const auto& wp=travel.waypoints()[travel.selectedWaypoint];const auto d=wp.position-player.position(),f=player.lookDirection();const float a=std::atan2(d.z,d.x)-std::atan2(f.z,f.x);
         rect(width*.5f-140,25,280,30,{0,0,0,.65f});text(wp.name+"  "+std::to_string(int(glm::length(glm::vec2(d.x,d.z))))+" BLOCKS",width*.5f-125,34,1.2f);needle(width*.5f+123,42,a,10,{1,.8f,.2f,1});}
     float mapX=16,mapY=float(height)-270,mapSize=200;
@@ -3081,7 +3117,7 @@ void Renderer::renderNavigation(int width,int height,const Transportation& trave
     }drawMenuVertices(v.data(),v.size());
 }
 
-void Renderer::renderBuildingOverlay(int width,int height,const World& world,const Player& player,const glm::mat4& view,const glm::mat4& projection,bool editor,const std::string& draft,const glm::ivec3& target,const SignEditor* editing) const {
+void Renderer::renderBuildingOverlay(int width,int height,const World& world,const Player& player,const glm::mat4& view,const glm::mat4& projection,bool editor,const std::string& draft,const glm::ivec3&,const SignEditor* editing) const {
  thread_local std::vector<UiVertex> data;data.clear();
  if(editor){
   const float x=width*.5f-230,y=height*.5f-125;addRect(data,x-24,y-16,508,250,{.12f,.075f,.04f,.96f},width,height);

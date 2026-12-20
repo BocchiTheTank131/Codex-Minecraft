@@ -10,6 +10,7 @@
 #include <cwctype>
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <stdexcept>
 #ifndef _WIN32
 #include <sys/file.h>
@@ -192,6 +193,11 @@ bool durable(const std::string& path) {
     int file=::open(path.c_str(),O_WRONLY);if(file<0)return false;bool ok=::fsync(file)==0;::close(file);return ok;
 #endif
 }
+bool validComponent(const std::string& name,const std::vector<std::string>& seen) {
+    return !name.empty() && name!="." && name!=".." && name.find('\0')==std::string::npos &&
+           std::filesystem::path(name).filename()==std::filesystem::path(name) &&
+           std::find(seen.begin(),seen.end(),name)==seen.end();
+}
 bool rollback(const std::string& journal,const std::vector<Entry>& entries) {
     for(const auto& e:entries) {
         std::error_code ec;
@@ -229,13 +235,20 @@ bool recover(const std::string& journal) {
     std::ifstream f(journal);std::string magic;unsigned count=0;f>>magic>>count;
     if(magic!="VXCHECK1"||count>16||!count){error(journal,"invalid-journal",0);return false;}
     std::vector<Entry> entries;
+    const auto journalPath=std::filesystem::absolute(journal).lexically_normal();
     for(unsigned i=0;i<count;++i){Entry e;if(!(f>>std::quoted(e.path)>>e.existed)){error(journal,"truncated-journal",0);return false;}
         // A world checkpoint cannot overwrite files outside its own directory.
-        const auto journalParent=std::filesystem::absolute(journal).parent_path().lexically_normal();
+        if(e.path.empty() || e.path.find('\0')!=std::string::npos){error(journal,"invalid-journal-path",0);return false;}
         const auto target=std::filesystem::absolute(e.path).lexically_normal();
-        if(target.parent_path()!=journalParent){error(journal,"invalid-journal-path",0);return false;}
+        if(target.parent_path()!=journalPath.parent_path() || target==journalPath || !target.has_filename() ||
+           std::any_of(entries.begin(),entries.end(),[&](const Entry& prior){return prior.path==target;})){
+            error(journal,"invalid-or-duplicate-journal-path",0);return false;
+        }
+        e.path=target.string();
         entries.push_back(e);
     }
+    f>>std::ws;
+    if(!f.eof() || f.bad()){error(journal,"unexpected-journal-data",0);return false;}
     f.close();const bool ok=rollback(journal,entries);
     if(ok)std::cerr<<"Recovered interrupted checkpoint "<<std::quoted(journal)<<'\n';
     return ok;
@@ -244,19 +257,23 @@ bool verifyCheckpoint(const std::string& directory, std::string* reason) {
     if(reason)reason->clear();
     const auto root=std::filesystem::path(directory);
     const auto manifest=root/"checkpoint.manifest";
-    if(!std::filesystem::exists(manifest))return true; // Unmodified legacy worlds.
     const auto fail=[&](const std::filesystem::path& component,const std::string& detail){
         if(reason)*reason=component.filename().string()+": "+detail;
         error(component.string(),"checkpoint-integrity",0);
         std::cerr<<"Checkpoint detail: "<<detail<<"; automatic retries stopped; use verified recovery copy\n";
         return false;
     };
-    if(std::filesystem::file_size(manifest)>65536)return fail(manifest,"manifest exceeds 64 KiB");
+    std::error_code ec;
+    if(!std::filesystem::exists(manifest,ec))return !ec || fail(manifest,ec.message()); // Legacy worlds have no manifest.
+    if(!std::filesystem::is_regular_file(manifest,ec))return fail(manifest,"unreadable or non-file manifest");
+    const auto length=std::filesystem::file_size(manifest,ec);
+    if(ec)return fail(manifest,ec.message());
+    if(length>65536)return fail(manifest,"manifest exceeds 64 KiB");
     std::ifstream f(manifest);std::string magic;std::uint64_t generation=0;unsigned count=0;
     if(!(f>>magic>>generation>>count)||magic!="VXMAN1"||!generation||!count||count>16)return fail(manifest,"invalid manifest header");
     std::vector<std::string> seen;
     for(unsigned i=0;i<count;++i){std::string name;std::uint64_t bytes=0,hash=0,actualBytes=0,actualHash=0;
-        if(!(f>>std::quoted(name)>>bytes>>hash)||name.empty()||name=="."||name==".."||std::filesystem::path(name).filename()!=std::filesystem::path(name)||std::find(seen.begin(),seen.end(),name)!=seen.end())return fail(manifest,"invalid or duplicate component record");
+        if(!(f>>std::quoted(name)>>bytes>>hash)||!validComponent(name,seen))return fail(manifest,"invalid or duplicate component record");
         seen.push_back(name);
         if(!signature((root/name).string(),actualBytes,actualHash)||actualBytes!=bytes||actualHash!=hash){
             std::ostringstream detail;detail<<"generation="<<generation<<" expected_bytes="<<bytes<<" actual_bytes="<<actualBytes<<" expected_hash="<<hash<<" actual_hash="<<actualHash;
@@ -272,7 +289,7 @@ bool copyPrevious(const std::string& directory,const std::string& destination){
     if(!(f>>magic>>generation>>count)||magic!="VXMAN1"||!generation||!count||count>16)return false;
     std::vector<std::string> files;
     for(unsigned i=0;i<count;++i){std::string name;std::uint64_t bytes=0,hash=0,actualBytes=0,actualHash=0;
-        if(!(f>>std::quoted(name)>>bytes>>hash)||name.empty()||std::filesystem::path(name).filename()!=std::filesystem::path(name)||
+        if(!(f>>std::quoted(name)>>bytes>>hash)||!validComponent(name,files)||
             !signature((root/(name+".checkpoint-old")).string(),actualBytes,actualHash)||actualBytes!=bytes||actualHash!=hash)return false;
         files.push_back(name);
     }
@@ -284,28 +301,55 @@ bool copyPrevious(const std::string& directory,const std::string& destination){
 struct Checkpoint::Impl {
     std::unique_lock<std::recursive_mutex> lock{mutex};
     std::string journal;WriterLock writer;std::vector<Entry> entries;bool ready=false,committed=false,permanent=false;std::string reason;
-    explicit Impl(std::string j):journal(std::move(j)),writer(journal){
+    explicit Impl(std::string j):journal(std::filesystem::absolute(j).lexically_normal().string()),writer(journal){
         if(staged)throw std::logic_error("Nested save checkpoint");
         if(!writer.acquired)reason="Save writer is busy";
         else if(!recover(journal)){reason="save.checkpoint: interrupted checkpoint requires recovery";permanent=true;}
         else if(!verifyCheckpoint(std::filesystem::path(journal).parent_path().string(),&reason))permanent=true;
         else ready=true;
-        staged=&entries;stageReady=ready;stageDirectory=std::filesystem::absolute(journal).lexically_normal().parent_path();
+        stageDirectory=std::filesystem::absolute(journal).lexically_normal().parent_path();
+        staged=&entries;stageReady=ready;
     }
 };
 Checkpoint::Checkpoint(const std::string& journal):impl_(new Impl(journal)){}
 Checkpoint::~Checkpoint(){staged=nullptr;stageReady=false;stageDirectory.clear();}
-bool Checkpoint::ready()const{return impl_->ready;}
+bool Checkpoint::ready()const{return impl_->ready && staged==&impl_->entries && stageReady;}
 bool Checkpoint::permanentFailure()const{return impl_->permanent;}
 const std::string& Checkpoint::failureReason()const{return impl_->reason;}
-std::future<bool> Checkpoint::commitAsync(std::shared_ptr<CommitStatus> status){
-    if(!impl_->ready||impl_->committed){if(status){status->permanentFailure=impl_->permanent;status->reason=impl_->reason;}std::promise<bool> result;result.set_value(false);return result.get_future();}
-    impl_->committed=true;
-    return std::async(std::launch::async,[journal=impl_->journal,entries=std::move(impl_->entries),status]()mutable{
-        Checkpoint checkpoint(journal);checkpoint.impl_->entries=std::move(entries);
-        if(status){status->permanentFailure=checkpoint.permanentFailure();status->reason=checkpoint.failureReason();}
-        return checkpoint.commit();
-    });
+std::future<bool> Checkpoint::commitAsync(std::shared_ptr<CommitStatus> status) {
+    std::promise<bool> completion;
+    auto result = completion.get_future();
+    auto& state = *impl_;
+    bool saved = false;
+    try {
+        // The transaction owns thread-affine locks and fixed .tmp paths.
+        // Hold both locks through commit so another writer cannot reuse them.
+        const bool canCommit = ready() && !state.committed;
+        if (canCommit) {
+            const auto directory = std::filesystem::path(state.journal).parent_path();
+            if (!verifyCheckpoint(directory.string(), &state.reason)) {
+                state.ready = false;
+                state.permanent = true;
+            }
+        }
+        if (status) {
+            status->permanentFailure = state.permanent;
+            status->reason = state.reason;
+        }
+        if (canCommit) {
+            saved = commit();
+            state.committed = true;
+            if (staged == &state.entries)
+                stageReady = false;
+        }
+        completion.set_value(saved);
+    } catch (...) {
+        state.committed = true;
+        if (staged == &state.entries)
+            stageReady = false;
+        completion.set_exception(std::current_exception());
+    }
+    return result;
 }
 std::future<bool> commitSnapshotAsync(std::string journal,std::vector<SnapshotComponent> components,
                                       std::shared_ptr<CommitStatus> status) {
@@ -351,12 +395,20 @@ bool writeImpl(const std::string& path,std::ios::openmode mode,const std::functi
             if(managed){error(absolute,"checkpoint-transaction-required",0);return false;}
         }
     }
+    // A second write can truncate an already staged .tmp file. Invalidate the
+    // transaction until serialization and registration both finish, even on throw.
+    if(staged)stageReady=false;
     if(!serialize(absolute,mode,writer))return false;
-    if(staged){for(const auto& e:*staged)if(e.path==absolute)return true;staged->push_back({absolute,false});return true;}
+    if(staged){
+        if(std::none_of(staged->begin(),staged->end(),[&](const Entry& e){return e.path==absolute;}))
+            staged->push_back({absolute,false});
+        stageReady=true;
+        return true;
+    }
     return replaceFile(absolute,absolute+".tmp");
 }
 bool Checkpoint::commit() {
-    auto& s=*impl_;if(!s.ready||s.committed||s.entries.empty()||s.entries.size()>15)return false;staged=nullptr;
+    auto& s=*impl_;if(!ready()||s.committed||s.entries.empty()||s.entries.size()>15)return false;staged=nullptr;
     // The manifest participates in the same rollback transaction. Its monotonic
     // generation identifies one complete set; checksums also detect lost sidecars.
     const auto manifest=(std::filesystem::path(s.journal).parent_path()/"checkpoint.manifest").string();
@@ -364,12 +416,20 @@ bool Checkpoint::commit() {
     std::vector<Record> records;
     std::uint64_t generation=0;{
         std::ifstream old(manifest);std::string magic;unsigned n=0;
-        if(old>>magic>>generation>>n)for(unsigned i=0;i<n;++i){Record r;old>>std::quoted(r.name)>>r.bytes>>r.hash;records.push_back(r);}
+        if(std::filesystem::exists(manifest)){
+            if(!(old>>magic>>generation>>n) || magic!="VXMAN1" || !generation || !n || n>16)return false;
+            for(unsigned i=0;i<n;++i){
+                Record r;
+                if(!(old>>std::quoted(r.name)>>r.bytes>>r.hash))return false;
+                records.push_back(r);
+            }
+        }
     }
     if(generation==UINT64_MAX)return false;
     for(const auto& e:s.entries){Record r;r.name=std::filesystem::path(e.path).filename().string();if(!signature(e.path+".tmp",r.bytes,r.hash))return false;
         auto found=std::find_if(records.begin(),records.end(),[&](const auto& old){return old.name==r.name;});
         if(found==records.end())records.push_back(r);else *found=r;}
+    if(records.size()>16)return false; // The reader enforces this bound on the merged manifest.
     if(!serialize(manifest,std::ios::out,[&](std::ofstream& f){
         f<<"VXMAN1 "<<generation+1<<' '<<records.size()<<'\n';
         for(const auto& r:records)f<<std::quoted(r.name)<<' '<<r.bytes<<' '<<r.hash<<'\n';

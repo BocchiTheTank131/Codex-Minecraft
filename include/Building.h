@@ -17,7 +17,12 @@ bool buildingTransparent(Block);
 bool validBuildingState(Block);
 std::uint8_t buildingEmission(Block);
 struct BuildingBox {glm::vec3 minimum{0},maximum{1};};
-struct BuildingBoxes {std::array<BuildingBox,24> boxes{};int count=0;void add(float x,float y,float z,float X,float Y,float Z){boxes[count++]={{x,y,z},{X,Y,Z}};} };
+struct BuildingBoxes {
+    static constexpr int MaxBoxes = 24;
+    std::array<BuildingBox, MaxBoxes> boxes{};
+    int count = 0;
+    void add(float x,float y,float z,float X,float Y,float Z){boxes[count++]={{x,y,z},{X,Y,Z}};}
+};
 BuildingBoxes buildingBoxes(Block,bool collision=false);
 BlockGeometryProperties buildingGeometry(Block);
 Block buildingConnectedState(const World&,const glm::ivec3&,Block);

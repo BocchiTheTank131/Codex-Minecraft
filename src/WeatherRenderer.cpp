@@ -1,3 +1,4 @@
+#include "Renderer.h"
 #include "WeatherRenderer.h"
 #include "World.h"
 #include "Settings.h"
@@ -18,24 +19,15 @@ const std::array<SplashEdge,8>& splashEdges(){
             result[i]={start,end,glm::normalize(start+end)};}
         return result;}();return edges;
 }
-GLuint shader(GLenum kind,const char* source) {
-    GLuint s=glCreateShader(kind); glShaderSource(s,1,&source,nullptr); glCompileShader(s);
-    GLint success=0; glGetShaderiv(s,GL_COMPILE_STATUS,&success);
-    if (!success) { char log[1024]{}; glGetShaderInfoLog(s,1024,nullptr,log); glDeleteShader(s); throw std::runtime_error(log); }
-    return s;
-}
+
 }
 WeatherRenderer::WeatherRenderer() {
     const char* vs="#version 330 core\nlayout(location=0) in vec3 p; layout(location=1) in vec4 c; uniform mat4 vp; out vec4 color; void main(){gl_Position=vp*vec4(p,1);color=c;}";
     const char* fs="#version 330 core\nin vec4 color; out vec4 fragColor; void main(){fragColor=color;}";
-    GLuint v=shader(GL_VERTEX_SHADER,vs),f=shader(GL_FRAGMENT_SHADER,fs);
-    program_=glCreateProgram(); glAttachShader(program_,v); glAttachShader(program_,f); glLinkProgram(program_);
-    glDeleteShader(v); glDeleteShader(f); GLint ok=0; glGetProgramiv(program_,GL_LINK_STATUS,&ok);
-    if (!ok) throw std::runtime_error("Weather shader link failed");
+    vertices_.reserve(150000);
+    program_=Renderer::makeProgram(vs,fs);
     vp_=glGetUniformLocation(program_,"vp");
     glGenVertexArrays(1,&vao_); glGenBuffers(1,&vbo_); glBindVertexArray(vao_); glBindBuffer(GL_ARRAY_BUFFER,vbo_);
-    // Fixed upper bound: 4096 columns, five precipitation quads plus a splash.
-    vertices_.reserve(150000);
     glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,sizeof(Vertex),nullptr); glEnableVertexAttribArray(0);
     glVertexAttribPointer(1,4,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(sizeof(glm::vec3))); glEnableVertexAttribArray(1);
     glBindVertexArray(0);
@@ -51,6 +43,8 @@ void WeatherRenderer::render(const Weather& weather,const World& world,const Gam
                             double time,float daylight) {
     vertices_.clear(); particleCount_=0;
     if (s.weatherQuality==0) return; // Zero exposure/biome scans, uploads or draws.
+    const float density=s.precipitationDensity*weather.intensity();
+    if(!(density>.005f) && (!s.lightningEffects || weather.bolts().empty()))return;
     const glm::mat4 inverse=glm::inverse(view);
     const glm::vec3 right=glm::normalize(glm::vec3(inverse[0]));
     const glm::vec3 up=glm::normalize(glm::vec3(inverse[1]));
@@ -58,7 +52,6 @@ void WeatherRenderer::render(const Weather& weather,const World& world,const Gam
     const int stride=s.weatherQuality==1 ? 2 : 1;
     const int cx=static_cast<int>(std::floor(camera.x)),cz=static_cast<int>(std::floor(camera.z));
     const float t=static_cast<float>(std::fmod(time,3600.0));
-    const float density=s.precipitationDensity*weather.intensity();
     int biomeBudget=128;
     if (density>.005f) for (int z=cz-radius;z<=cz+radius;z+=stride) for (int x=cx-radius;x<=cx+radius;x+=stride) {
         const float d=static_cast<float>((x-cx)*(x-cx)+(z-cz)*(z-cz));

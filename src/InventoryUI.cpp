@@ -347,7 +347,7 @@ void Renderer::renderInventory(
     icon(v, inv.cursorStack(), static_cast<float>(mx) - 22, static_cast<float>(my) - 22, 44, W, H);
     inventoryActions(v,mode,W,H,inv);
     const auto recipeHit=UiLayout::hit(mode,mx,my,W,H,0,recipeBook.entries.size(),recipeBook.page);
-    if(recipeHit.kind==UiSlotKind::RecipeItem){const int index=recipeBook.entries[recipeBook.page*8+recipeHit.index];const auto feedback=recipeFeedback(inv,index,table);auto box=InventoryTooltip::bounds(W,H,mx,my,310);const float bh=55+feedback.missing.size()*15;box.y=std::clamp(box.y,4.f,std::max(4.f,H-bh-4));rect(v,box.x,box.y,326,bh,{.05f,.05f,.06f,.98f},W,H);text(v,itemDefinition(craftingRecipes()[index].output).displayName,box.x+8,box.y+8,1.1f,{1,1,1,1},W,H);text(v,feedback.message,box.x+8,box.y+25,1.1f,{1,.8f,.5f,1},W,H);for(int i=0;i<int(feedback.missing.size());++i)text(v,feedback.missing[i],box.x+8,box.y+43+i*15,1.05f,{1,1,1,1},W,H);}
+    if(recipeHit.kind==UiSlotKind::RecipeItem){const int index=recipeBook.entries[recipeBook.page*8+recipeHit.index];const auto feedback=recipeFeedback(inv,index,table);auto box=InventoryTooltip::bounds(W,H,mx,my,310);const float bh=static_cast<float>(55+feedback.missing.size()*15);box.y=std::clamp(box.y,4.f,std::max(4.f,H-bh-4));rect(v,box.x,box.y,326,bh,{.05f,.05f,.06f,.98f},W,H);text(v,itemDefinition(craftingRecipes()[index].output).displayName,box.x+8,box.y+8,1.1f,{1,1,1,1},W,H);text(v,feedback.message,box.x+8,box.y+25,1.1f,{1,.8f,.5f,1},W,H);for(int i=0;i<int(feedback.missing.size());++i)text(v,feedback.missing[i],box.x+8,box.y+43+i*15,1.05f,{1,1,1,1},W,H);}
     else tooltip(v,mode,W,H,inv,mx,my,&recipeBook);
     flush(v, uiVbo_, uiVao_, uiProgram_, itemTexture_, uiItemAtlasUniform_);
 }

@@ -17,7 +17,9 @@ template<class T>bool rd(std::ifstream& f,T& t){f.read(reinterpret_cast<char*>(&
 bool valid(glm::vec3 p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z)&&std::abs(p.x)<30000000&&std::abs(p.z)<30000000&&std::abs(p.y)<10000;}
 std::string cleanName(std::string name){name.erase(std::remove_if(name.begin(),name.end(),[](unsigned char c){return c<32||c>126;}),name.end());if(name.size()>24)name.resize(24);return name;}
 }
-Transportation::~Transportation(){finishMapJob(true);}
+// The async job owns its inputs. Wait for it without applying discarded pixels
+// or propagating a worker exception out of the destructor.
+Transportation::~Transportation(){if(mapJob_.valid())mapJob_.wait();}
 const ExplorationMap* Transportation::map(std::uint32_t id) const{for(const auto& m:maps_)if(m.id==id)return &m;return nullptr;}
 std::size_t Transportation::reclaimMaps(const std::unordered_set<std::uint32_t>& references){
     finishMapJob(true);const auto before=maps_.size();
@@ -61,10 +63,12 @@ void Transportation::reveal(const World& w,const Player& player,std::uint32_t id
     const bool refreshing=refreshMap_==id;
     const int yCell=int(std::floor(player.position().y));
     if(!refreshing && surveyComplete_ && surveyMap_==id && surveyX_==px && surveyZ_==pz && surveyY_==yCell && surveyChunks_==w.loadedChunkCount()&&revealTimer_<1.f)return;
-    std::vector<Sample> samples;samples.reserve(budget);
+    std::vector<Sample> samples;
     surveyMap_=id;surveyX_=px;surveyZ_=pz;surveyY_=yCell;surveyChunks_=w.loadedChunkCount();
-    const int begin=refreshing?refreshCursor_:0;
-    const int end=refreshing?std::min(16384,begin+512):16384;
+    // A normal survey can only see rows intersecting the reveal circle.
+    // Refresh still scans all previously surveyed pixels in fixed batches.
+    const int begin=refreshing?refreshCursor_:std::clamp(pz-radius,0,128)*128;
+    const int end=refreshing?std::min(16384,begin+512):std::clamp(pz+radius+1,0,128)*128;
     int cursor=begin;
     for(;cursor<end && samples.size()<budget;++cursor){
         const int x=cursor%128,z=cursor/128,index=cursor;
@@ -92,6 +96,7 @@ void Transportation::reveal(const World& w,const Player& player,std::uint32_t id
         else if(b==Block::Sand||b==Block::Sandstone)color={.82f,.75f,.47f};
         else if(b==Block::SnowBlock||b==Block::Snow||b==Block::Ice||(b>=Block::Snow2&&b<=Block::Snow8))color={.86f,.92f,.95f};
         else if(b==Block::Stone||b==Block::Gravel||b==Block::Deepslate)color={.46f,.47f,.49f};
+        if(samples.empty())samples.reserve(budget);
         samples.push_back({index,y,color});
     }
     if(refreshing){refreshCursor_=cursor;if(cursor>=16384){refreshMap_=0;refreshCursor_=0;}}
@@ -143,11 +148,12 @@ bool Transportation::load(const std::string& path,std::uint32_t seed){
     if(!rd(f,n)||n>128)return false;ids.clear();
     for(unsigned i=0;i<n;++i){ExplorationMap m;std::uint32_t count;if(!rd(f,m.id)||!m.id||m.id>=temp.nextMap_||!ids.insert(m.id).second||!rd(f,m.originX)||!rd(f,m.originZ)||std::abs(double(m.originX))>30002048||std::abs(double(m.originZ))>30002048||!rd(f,m.scale)||m.scale<0||m.scale>4||!rd(f,count)||(count!=~0U && count>16384))return false;
         if(count==~0U){f.read(reinterpret_cast<char*>(m.pixels.data()),65536);if(!f)return false;}
-        else for(unsigned k=0;k<count;++k){std::uint16_t index;std::uint32_t color;if(!rd(f,index)||index>=16384||!rd(f,color)||m.pixels[index])return false;m.pixels[index]=color;}temp.maps_.push_back(m);}
+        else for(unsigned k=0;k<count;++k){std::uint16_t index;std::uint32_t color;if(!rd(f,index)||index>=16384||!rd(f,color)||!color||m.pixels[index])return false;m.pixels[index]=color;}temp.maps_.push_back(m);}
     if(!rd(f,n)||n>64)return false;
     for(unsigned i=0;i<n;++i){Waypoint wp;std::uint8_t length;if(!rd(f,length)||!length||length>24)return false;wp.name.resize(length);f.read(wp.name.data(),length);if(!rd(f,wp.position)||!valid(wp.position)||cleanName(wp.name)!=wp.name)return false;temp.waypoints_.push_back(wp);}
     if(temp.selectedWaypoint< -1||temp.selectedWaypoint>=int(temp.waypoints_.size())||f.peek()!=std::char_traits<char>::eof())return false;
     if(temp.rider_ && std::none_of(temp.boats_.begin(),temp.boats_.end(),[&](const auto& b){return b.id==temp.rider_;}))return false;
     finishMapJob(true);spawn_=temp.spawn_;nextBoat_=temp.nextBoat_;nextMap_=temp.nextMap_;selectedWaypoint=temp.selectedWaypoint;
+    refreshMap_=0;refreshCursor_=0;surveyComplete_=false;surveyMap_=0;revealTimer_=0;
     boats_=std::move(temp.boats_);maps_=std::move(temp.maps_);waypoints_=std::move(temp.waypoints_);rider_=temp.rider_;riderRevision_=0;return true;
 }

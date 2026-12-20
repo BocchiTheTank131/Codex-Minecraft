@@ -9,9 +9,9 @@
             for(auto box:parts)check(box.instanced&&std::isfinite(box.center.x)&&box.size.x>0&&box.size.y>0&&box.size.z>0,"livestock_shared_batch_valid_parts");
             auto adult=mobs.mobOutline(0);mobs.animals_[0].age=-100;auto baby=mobs.mobOutline(0);
             check(glm::length(baby.size-adult.size*.55f)<.0001f,"calf_and_piglet_scale_about_feet");mobs.animals_[0].age=0;
-            check(mobs.targetedAnimal(c+glm::vec3(0,.6f,3),{0,0,-1},5)==0,"livestock_front_target");
-            check(mobs.targetedAnimal(c+glm::vec3(0,type==SurvivalWorld::AnimalType::Cow?1.05f:.77f,3),{0,0,-1},5)==0,"livestock_head_target");
-            check(mobs.targetedAnimal(c+glm::vec3(3,.6f,0),{-1,0,0},5)==0,"livestock_side_target");
+            check(mobs.targetedAnimal(c+glm::vec3(0,.6f,3),{0,0,-1},5).index==0,"livestock_front_target");
+            check(mobs.targetedAnimal(c+glm::vec3(0,type==SurvivalWorld::AnimalType::Cow?1.05f:.77f,3),{0,0,-1},5).index==0,"livestock_head_target");
+            check(mobs.targetedAnimal(c+glm::vec3(3,.6f,0),{-1,0,0},5).index==0,"livestock_side_target");
             for(int fps:{15,30,60,120}){
                 auto moving=a;
                 for(int frame=0;frame<fps*2;++frame)mobs.updateAnimal(moving,1.f/fps,w,player,inventory,1);

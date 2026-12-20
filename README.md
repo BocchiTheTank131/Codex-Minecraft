@@ -6,20 +6,58 @@
 
 ### A modern C++17 / OpenGL 3.3 voxel sandbox crafted entirely with ChatGPT Codex.
 
-[![Release](https://img.shields.io/badge/Release-v2.20.2-blue.svg?style=for-the-badge&logo=github)](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/tag/v2.20.2)
+[![Release](https://img.shields.io/badge/Release-v2.20.3-blue.svg?style=for-the-badge&logo=github)](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/tag/v2.20.3)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?style=for-the-badge&logo=c%2B%2B)](https://en.wikipedia.org/wiki/C%2B%2B17)
 [![OpenGL 3.3](https://img.shields.io/badge/OpenGL-3.3%20Core-5586A4.svg?style=for-the-badge&logo=opengl)](https://www.khronos.org/opengl/)
 [![CMake](https://img.shields.io/badge/CMake-3.20%2B-064F8C.svg?style=for-the-badge&logo=cmake)](https://cmake.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg?style=for-the-badge&logo=windows)](https://github.com/BocchiTheTank131/Codex-Minecraft)
 [![Built with Codex](https://img.shields.io/badge/Developed%20With-ChatGPT%20Codex-brightgreen.svg?style=for-the-badge&logo=openai)](https://openai.com)
 
-**[Latest Release (v2.20.2)](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/tag/v2.20.2)** • **[Features](#core-gameplay-systems)** • **[Controls](#complete-controls-reference)** • **[Commands](#in-game-console-commands)** • **[Crafting](#crafting-smelting--recipes)** • **[Architecture](#engine-architecture--technical-deep-dive)** • **[Building](#building-from-source)**
+**[Latest Release (v2.20.3)](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/tag/v2.20.3)** • **[Features](#core-gameplay-systems)** • **[Controls](#complete-controls-reference)** • **[Commands](#in-game-console-commands)** • **[Crafting](#crafting-smelting--recipes)** • **[Architecture](#engine-architecture--technical-deep-dive)** • **[Building](#building-from-source)**
 
 </div>
 
+### v2.20.3 — Coastlines, Combat & Stability
+
+[Windows Setup](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/download/v2.20.3/VoxelFrontier-v2.20.3-Windows-Setup.exe) installs the full game with persistent worlds.
+[Windows Standalone](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/download/v2.20.3/VoxelFrontier-v2.20.3-Windows-Standalone.exe) runs the stateless demo.
+[SHA256SUMS.txt](https://github.com/BocchiTheTank131/Codex-Minecraft/releases/download/v2.20.3/SHA256SUMS.txt) verifies both downloads.
+
+#### Generator V25
+
+New worlds use Generator V25. It uses higher-frequency, multi-angle continental
+and coastal fields (~61–67% interconnected land) for smaller continents and
+ocean basins, shorter ocean crossings, more varied sandy and rocky shorelines,
+and easier travel between regions. Coastal lowlands blend smoothly into the
+existing hills and mountain ranges, while older worlds retain their saved
+generator (V1–V24 byte-compatible). See the
+[Generator V25 validation report](docs/GENERATOR_V25_VALIDATION.md) for paired
+15,360- and 46,080-block maps, metrics, native captures, parity results, and
+limits.
+
+#### Combat and streaming
+
+Pillagers now telegraph melee attacks, check cover at the moment of impact, and
+recover after each swing. Step out of their reach, turn a raised shield toward
+the blow, or land an axe hit to interrupt the windup. They can take short routes
+around obstacles in loaded terrain and return to their post after losing the
+player. Melee targeting uses the distance to the mob's hit surface.
+
+The source update also reduces repeated rendering and streaming setup and
+contains terrain worker failures. The [validation report](docs/COMBAT_STREAMING_VALIDATION.md)
+covers controls, compatibility, benchmark conditions, and measured limits.
+
+#### Save reliability and maps
+
+Manual saves now keep a distinct recovery checkpoint when an autosave is already
+queued. The game also handles interrupted world metadata updates, malformed settings
+and map reloads more safely. Map surveys skip rows outside the reveal radius.
+See the [release notes](docs/RELEASE_v2.20.3.md) and
+[maintenance audit](docs/MAINTENANCE_AUDIT_2026-12-20.md) for compatibility checks and test results.
+
 ### v2.20.2 — Visual & Atmospheric Polish
 
-The local build adds warmer twilight, softer cloud layers, restrained celestial
+This release added warmer twilight, softer cloud layers, restrained celestial
 lighting, textured water ripples and horizon reflections, and smooth camera-based
 underwater attenuation. Terrain, models, dropped items and held sprites now use
 more consistent local sunlight/blocklight and weather coloration. Grass and
@@ -65,7 +103,8 @@ Validation used isolated profiles; no real saved worlds were modified.
 ## Table of Contents
 
 - [About Voxel Frontier](#about-voxel-frontier)
-- [Latest Release: v2.20.0 — Villages & Living World](#latest-release-v2200--villages--living-world)
+- [v2.20.3 — Coastlines, Combat & Stability](#v2203--coastlines-combat--stability)
+- [v2.20.0 — Villages & Living World](#v2200--villages--living-world)
 - [Core Gameplay Systems](#core-gameplay-systems)
   - [1. Procedural Generation & World Architecture](#1-procedural-generation--world-architecture)
   - [2. The 35 Biomes Directory](#2-the-35-biomes-directory)
@@ -121,7 +160,7 @@ Validation used isolated profiles; no real saved worlds were modified.
 
 ---
 
-## Latest Release: v2.20.0 — Villages & Living World
+## v2.20.0 — Villages & Living World
 
 The **v2.20.0: Villages & Living World** release transforms static procedural structures into vibrant, living communities with persistent identities, daily schedules, dynamic barter economies, and player-guided public works.
 
@@ -179,7 +218,8 @@ Voxel Frontier's procedural terrain engine uses layered multi-octave coherent no
 * **Vertical Span**: 384 blocks, spanning from **Y = -64 to Y = 319**.
 * **Sea Level**: Fixed at **Y = 64**.
 * **Natural Generation Ceiling**: Natural surface terrain, vegetation, and structures are capped at **Y = 256** using smooth peak compression. Player building continues freely up to **Y = 319**.
-* **Generator Versions**: 24 distinct generator iterations are fully preserved in engine code. Existing worlds retain their original generator (V1–V24); newly created worlds utilize **Generator V24** (Exploration Chambers & Relics) or **V23** (Connected Uplands & Lakes).
+* **Generator Versions.** New worlds use **Generator V25**. Existing worlds
+  keep their saved generator, including when they stream unexplored chunks.
 
 ---
 
@@ -447,7 +487,9 @@ Billboard Hostiles:  [Hitori Gotoh]  [Kita Ikuyo]  [Nijika Ijichi]  [Ryo Yamada]
 
 ### Settlement NPCs & Raiders
 * **Villager**: 20 HP. Peaceful inhabitants of villages. Participates in barter trade, public works, and daily routines. Flee from hostiles.
-* **Pillager**: 24 HP. Hostile raiders spawning in Pillager Outposts and subterranean Monster Dungeons. Wields ranged crossbows and patrols territory.
+* **Pillagers** have 14 HP in standard encounters. They pursue players from outposts,
+  dungeons, and other encounters. A raised weapon signals a committed melee
+  strike. Cover and distance can make it miss.
 
 ### The Four Original Billboard Hostiles
 Four unique hostile mobs inspired by *Bocchi the Rock!*, rendered as camera-facing 1.75-block pixel-art billboard sprites with custom behaviors:
@@ -764,7 +806,9 @@ Launch `VoxelFrontier.exe` with command-line flags to automate testing, benchmar
 ### Multithreaded Chunk Streaming & Scheduling
 * **Decoupled Worker Pools**: Terrain generation (noise, caves, structures) and chunk meshing (vertex generation) execute across separate thread pools scaled to CPU core count.
 * **Frustum-Prioritized Streaming**: Chunks directly in front of the player's view vector receive top generation priority, minimizing visual pop-in during sprint or flight navigation.
-* **Frame-Budgeted Uploads**: OpenGL buffer uploads occur exclusively on the main thread and adhere to strict millisecond frame budgets, preventing stutter during high-speed travel.
+* **Frame-budgeted uploads** run on the main thread within a
+  soft frame budget. Individual driver calls can overrun the budget. Work for
+  unloaded chunks or reset worlds is discarded before upload.
 
 ### Coordinated Checkpoint Persistence & Fail-Safe Recovery
 * **Atomic Save Commits**: Saves are encoded from immutable background snapshots and committed atomically using staged directory renames. Worlds are never left in a corrupted half-written state.
@@ -894,6 +938,10 @@ Compiled installers and standalone executables are output directly to `dist/`.
 ---
 
 ## Version History & Release Milestones
+
+* **[v2.20.3 — Coastlines, Combat & Stability](docs/RELEASE_v2.20.3.md)** brings Generator V25, telegraphed Pillager attacks, streaming fixes and safer saves.
+* **[v2.20.2 — Visual & Atmospheric Polish](docs/RELEASE_v2.20.2.md)** refined skies, water, weather, outdoor lighting and inventory visibility.
+* **[v2.20.1 — Village Polish & Living World Improvements](docs/RELEASE_v2.20.1.md)** improved village life and livestock visuals.
 
 * **v2.20.0 — Villages & Living World**: Villager professions (Farmer, Smith, Librarian, Merchant), finite barter stock, 300s replenishment, daily NPC work/rest schedules, community projects (paved roads, market stall), village reputation tiers, and `VLG1`/`VIN1` save records.
 * **v2.19.0 — Exploration & Relics**: Generator V24, Three Bells / Divided Current / Pulse Hall puzzle chambers, Surveyor Compass, Echo Lantern, Ancient Explorer Tool, reusable Ancient Seals, locked vaults, and in-game Adventure Journal (`J`).

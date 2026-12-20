@@ -202,7 +202,7 @@ bool World::runUndergroundAudit(const std::string& directory,std::string& report
             chest=w.chestAt(pos,false);
             require(chest&&chest->slots[26].item==Item::AncientSeal&&chest->slots[0].empty(),"Chest reset on chunk unload/reload");
             const auto path=directory+"/modified-chest.vxw";glm::vec3 spawn(pos);
-            require(w.saveWorld(path,spawn),"Chest save failed");World loaded(123456789U,18);require(loaded.loadWorld(path,spawn)&&loaded.generationVersion()==generationVersion_,"New-world save load failed");
+            require(w.saveWorld(path,spawn),"Chest save failed");World loaded(123456789U,18);require(loaded.loadWorld(path,spawn)&&loaded.generationVersion()==generationVersion(),"New-world save load failed");
             loaded.prepareSpawnTerrain(glm::vec3(pos));chest=loaded.chestAt(pos,false);
             require(chest&&chest->slots[26].item==Item::AncientSeal&&chest->slots[0].empty(),"Chest contents reset on load");
             loaded.setBlock(pos.x,pos.y,pos.z,Block::Air);require(loaded.saveWorld(path,spawn),"Destroyed chest save failed");

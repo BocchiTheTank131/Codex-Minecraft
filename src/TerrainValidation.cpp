@@ -1,3 +1,4 @@
+#include "Renderer.h"
 #include "TerrainVertex.h"
 #include "World.h"
 #include "Definitions.h"
@@ -41,34 +42,37 @@ void main() {
                        float((aMaterial >> 24u) & 255u)) / 255.0;
 }
 )GLSL";
-
-
-GLuint program(const char* vs,const char* fs) {
-    GLuint shaders[2]={glCreateShader(GL_VERTEX_SHADER),glCreateShader(GL_FRAGMENT_SHADER)};
-    const char* sources[2]={vs,fs};
-    for(int i=0;i<2;++i) {
-        glShaderSource(shaders[i],1,&sources[i],nullptr);glCompileShader(shaders[i]);
-        GLint good;glGetShaderiv(shaders[i],GL_COMPILE_STATUS,&good);
-        if(!good) {char log[2048]{};glGetShaderInfoLog(shaders[i],2048,nullptr,log);throw std::runtime_error(log);}
-    }
-    const auto p=glCreateProgram();glAttachShader(p,shaders[0]);glAttachShader(p,shaders[1]);glLinkProgram(p);
-    for(auto shader:shaders)glDeleteShader(shader);
-    GLint good;glGetProgramiv(p,GL_LINK_STATUS,&good);if(!good)throw std::runtime_error("Terrain comparison link failed");return p;
-}
 }
 bool validateTerrainPackingGpu(const char* vertexShader,const char* fragmentShader,unsigned atlasTexture) {
-    GLint oldProgram,oldVao,oldArray,oldFramebuffer,oldTexture,viewport[4];
+    GLint oldProgram,oldVao,oldArray,oldFramebuffer,oldReadFramebuffer,oldTexture,viewport[4];
     glGetIntegerv(GL_CURRENT_PROGRAM,&oldProgram);glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&oldVao);
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING,&oldArray);glGetIntegerv(GL_FRAMEBUFFER_BINDING,&oldFramebuffer);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&oldReadFramebuffer);
+    GLfloat clearColor[4];glGetFloatv(GL_COLOR_CLEAR_VALUE,clearColor);
     glGetIntegerv(GL_TEXTURE_BINDING_2D,&oldTexture);glGetIntegerv(GL_VIEWPORT,viewport);
     const bool cull=glIsEnabled(GL_CULL_FACE),blend=glIsEnabled(GL_BLEND),depth=glIsEnabled(GL_DEPTH_TEST);
+    GLuint fbo=0,color=0,vao[3]{},vbo[3]{},p[3]{},ebo=0;
+    auto restore=[&] {
+        for(auto program:p)if(program)glDeleteProgram(program);
+        glDeleteBuffers(3,vbo);glDeleteBuffers(1,&ebo);glDeleteVertexArrays(3,vao);
+        glDeleteFramebuffers(1,&fbo);glDeleteTextures(1,&color);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,oldFramebuffer);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,oldReadFramebuffer);
+        glClearColor(clearColor[0],clearColor[1],clearColor[2],clearColor[3]);glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+        glBindTexture(GL_TEXTURE_2D,oldTexture);glBindVertexArray(oldVao);glBindBuffer(GL_ARRAY_BUFFER,oldArray);glUseProgram(oldProgram);
+        if(cull)glEnable(GL_CULL_FACE);if(blend)glEnable(GL_BLEND);if(depth)glEnable(GL_DEPTH_TEST);
+    };
+    struct RestoreOnExit {
+        decltype(restore)& cleanup;
+        ~RestoreOnExit(){cleanup();}
+    } guard{restore};
     glDisable(GL_CULL_FACE);glDisable(GL_BLEND);glDisable(GL_DEPTH_TEST);
-    GLuint fbo,color,vao[3],vbo[3],p[3],ebo=0;glGenFramebuffers(1,&fbo);glGenTextures(1,&color);
+    glGenFramebuffers(1,&fbo);glGenTextures(1,&color);
     glBindTexture(GL_TEXTURE_2D,color);glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,256,256,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
     glBindFramebuffer(GL_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,color,0);
     if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("Terrain comparison FBO incomplete");
     glViewport(0,0,256,256);glGenVertexArrays(3,vao);glGenBuffers(3,vbo);glGenBuffers(1,&ebo);
-    p[0]=program(LegacyVertexShader,fragmentShader);p[1]=program(vertexShader,fragmentShader);p[2]=program(vertexShader,fragmentShader);
+    p[0]=Renderer::makeProgram(LegacyVertexShader,fragmentShader);p[1]=Renderer::makeProgram(vertexShader,fragmentShader);p[2]=Renderer::makeProgram(vertexShader,fragmentShader);
     std::vector<VoxelVertex> raw;std::vector<PackedTerrainVertex> packed;
     const glm::vec3 normals[]={ {1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1},
         glm::normalize(glm::vec3(-1,0,1)),glm::normalize(glm::vec3(1,0,-1)),glm::normalize(glm::vec3(1,0,1)),glm::normalize(glm::vec3(-1,0,-1)) };
@@ -133,11 +137,6 @@ bool validateTerrainPackingGpu(const char* vertexShader,const char* fragmentShad
         equal &= pixels[0]==pixels[1] && pixels[0]==pixels[2];
     }
     const bool noError=glGetError()==GL_NO_ERROR;
-    glDeleteProgram(p[0]);glDeleteProgram(p[1]);glDeleteProgram(p[2]);glDeleteBuffers(3,vbo);glDeleteBuffers(1,&ebo);glDeleteVertexArrays(3,vao);
-    glDeleteFramebuffers(1,&fbo);glDeleteTextures(1,&color);
-    glBindFramebuffer(GL_FRAMEBUFFER,oldFramebuffer);glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
-    glBindTexture(GL_TEXTURE_2D,oldTexture);glBindVertexArray(oldVao);glBindBuffer(GL_ARRAY_BUFFER,oldArray);glUseProgram(oldProgram);
-    if(cull)glEnable(GL_CULL_FACE);if(blend)glEnable(GL_BLEND);if(depth)glEnable(GL_DEPTH_TEST);
     std::cout<<"Terrain packing GPU comparison: "<<(equal&&noError?"8 legacy/packed/indexed scenes pixel-identical":"FAILED")<<"; 48 to 28 bytes\n";
     return equal&&noError;
 }

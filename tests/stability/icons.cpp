@@ -81,7 +81,7 @@ int IconTest::generate(Game& g,const std::filesystem::path& output,const std::fi
  GLuint fb,texture,depth,vao,vbo;glGenFramebuffers(1,&fb);glBindFramebuffer(GL_FRAMEBUFFER,fb);glGenTextures(1,&texture);glBindTexture(GL_TEXTURE_2D,texture);glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,S,S,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
  glGenRenderbuffers(1,&depth);glBindRenderbuffer(GL_RENDERBUFFER,depth);glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT24,S,S);glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth);
  if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("Thumbnail FBO incomplete");
- const auto vertex=Renderer::compileShader(GL_VERTEX_SHADER,vs),fragment=Renderer::compileShader(GL_FRAGMENT_SHADER,fs),program=Renderer::linkProgram(vertex,fragment);glDeleteShader(vertex);glDeleteShader(fragment);
+ const auto program=Renderer::makeProgram(vs,fs);
  glGenVertexArrays(1,&vao);glGenBuffers(1,&vbo);glBindVertexArray(vao);glBindBuffer(GL_ARRAY_BUFFER,vbo);
  for(int attr=0;attr<5;++attr){const int sizes[]={3,3,2,1,3};const std::size_t offsets[]={offsetof(PreviewVertex,p),offsetof(PreviewVertex,n),offsetof(PreviewVertex,uv),offsetof(PreviewVertex,tile),offsetof(PreviewVertex,tint)};glEnableVertexAttribArray(attr);glVertexAttribPointer(attr,sizes[attr],GL_FLOAT,GL_FALSE,sizeof(PreviewVertex),reinterpret_cast<void*>(offsets[attr]));}
  glViewport(0,0,S,S);glUseProgram(program);glUniform1i(glGetUniformLocation(program,"atlas"),0);glDisable(GL_CULL_FACE);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LESS);glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);glDisable(GL_FRAMEBUFFER_SRGB);

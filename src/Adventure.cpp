@@ -222,7 +222,9 @@ bool Adventure::read(std::istream& in){
 }
 
 std::shared_ptr<const UndergroundPlan> UndergroundStructures::cached(int x,int z)const{std::lock_guard<std::mutex> lock(mutex_);auto it=cache_.find(std::int64_t(Adventure::regionId(x,z)));return it==cache_.end()?nullptr:it->second;}
-std::shared_ptr<const UndergroundPlan> World::cachedUndergroundPlan(int x,int z)const{return (generationVersion_>=24?underground24_:generationVersion_>=23?underground23_:generationVersion_>=21?underground21_:generationVersion_>=20?underground20_:underground_).cached(x,z);}
+std::shared_ptr<const UndergroundPlan> World::cachedUndergroundPlan(int x,int z) const {
+    return undergroundGenerator().cached(x,z);
+}
 std::vector<AdventureDiscovery> World::nearbyAdventureSites(glm::vec3 pos,float range)const{
     std::vector<AdventureDiscovery> result;range=std::clamp(range,0.f,768.f);
     const int cx=floorDiv(int(std::floor(pos.x)),16),cz=floorDiv(int(std::floor(pos.z)),16),radius=range<=16?1:std::min(48,int(range/16)+1);
@@ -241,7 +243,7 @@ std::vector<AdventureDiscovery> World::nearbyAdventureSites(glm::vec3 pos,float 
 
 bool SurvivalWorld::spawnRelicAmbush(std::uint64_t identity,const std::array<glm::ivec3,2>& positions,const World& w){
     const auto tag=identity^0xa719000000000000ULL;
-    unsigned existing=0;for(auto p:positions)existing+=spawnedStructureMarkers_.count(structureMobMarkerId(p.x,p.y,p.z,true));
+    std::size_t existing=0;for(auto p:positions)existing+=spawnedStructureMarkers_.count(structureMobMarkerId(p.x,p.y,p.z,true));
     if(existing)return existing==positions.size();
     if(animals_.size()+2>SaveValidation::MaxMobs||spawnedStructureMarkers_.size()+2>SaveValidation::MaxMarkers)return false;
     for(auto p:positions)if(!w.hasLoadedChunkAt(p.x,p.z)||!isSolid(w.getBlock(p.x,p.y-1,p.z))||isSolid(w.getBlock(p.x,p.y,p.z))||isSolid(w.getBlock(p.x,p.y+1,p.z)))return false;

@@ -40,6 +40,8 @@ public:
     Renderer& operator=(const Renderer&) = delete;
 
     void resetNavigationCache(){mapTextureId_=0;mapTextureRevision_=~0U;}
+    // The caller owns the linked program. Temporary shaders are always released.
+    static GLuint makeProgram(const char* vertexSource, const char* fragmentSource);
     bool validateTerrainPacking() const;
     unsigned occlusionCulledCount() const;
     unsigned occlusionQueryCount() const;
@@ -237,6 +239,7 @@ private:
     GLuint atlasTexture_ = 0, itemTexture_ = 0, skyVao_ = 0, uiVao_ = 0, uiVbo_ = 0,
            particleVao_ = 0, particleVbo_ = 0;
     GLuint villagerInstanceVbo_ = 0;
+    GLuint villagerInstanceVao_ = 0;
     GLuint entityVao_ = 0, entityVbo_ = 0, itemVao_ = 0, itemVbo_ = 0;
     GLuint hudVao_ = 0, hudVbo_ = 0;
     std::array<GLuint, 4> hostileTextures_{};
@@ -262,6 +265,8 @@ private:
     std::vector<glm::ivec3> haloSources_;
     static GLuint compileShader(GLenum type, const char* source);
     static GLuint linkProgram(GLuint vertexShader, GLuint fragmentShader);
+    void initializeResources();
+    void releaseResources() noexcept;
     static GLuint createAtlasTexture();
     static GLuint loadItemTexture(const std::string& path);
 };

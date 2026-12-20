@@ -728,6 +728,9 @@ bool Game::saveAll(bool asynchronous) {
     if(world_ && survival_)world_->flushBuildingDrops(*survival_);
     if(pendingSave_.valid()){
         if(asynchronous){saveQueued_=true;saveFeedback_.pending(glfwGetTime());return true;} // Coalesce to one fresh capture after this commit.
+        // This foreground save already includes any changes queued during capture.
+        // Letting pollSave service them too would rotate out the previous checkpoint.
+        saveQueued_ = false;
         pollSave(true);
     }
     if (!Persistence::enabled() || !world_) return true;
@@ -1650,12 +1653,12 @@ void Game::updateTargets() {
         return;
     }
 
-    interaction_.hasBlockTarget = world_->raycast(
-        player_->cameraPosition(), player_->lookDirection(), 6.0f, interaction_.blockTarget);
+    const glm::vec3 origin = player_->cameraPosition();
+    const glm::vec3 direction = player_->lookDirection();
+    interaction_.hasBlockTarget = world_->raycast(origin, direction, 6.0f, interaction_.blockTarget);
     const float blockDistance =
         interaction_.hasBlockTarget ? interaction_.blockTarget.distance : 6.0f;
-    interaction_.mobTarget = survival_->raycastMob(
-        player_->cameraPosition(), player_->lookDirection(), 5.0f, *world_, blockDistance);
+    interaction_.mobTarget = survival_->raycastMobBeforeBlock(origin, direction, 5.0f, blockDistance);
 }
 
 void Game::updatePlayingInteraction(float deltaTime) {

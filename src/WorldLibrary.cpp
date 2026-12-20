@@ -96,7 +96,14 @@ std::vector<SavedWorld> list() {
     for (const auto& entry : fs::directory_iterator("saves")) {
         try {
             if (entry.is_symlink() || !entry.is_directory() || entry.path().filename().string()[0] == '.') continue;
-            if (fs::is_regular_file(entry.path() / "world.info"))worlds.push_back(read(entry.path()));
+            // An interrupted replacement can leave only the backup or journal.
+            // Acquire the session before recovery, then check for a published world.
+            const auto info=entry.path()/"world.info";
+            if(fs::is_regular_file(info) || fs::is_regular_file(entry.path()/"save.checkpoint") ||
+               fs::is_regular_file(entry.path()/"world.info.replace-old")) {
+                auto world=read(entry.path());
+                if(fs::is_regular_file(info))worlds.push_back(std::move(world));
+            }
         } catch(const std::exception& error) {
             SavedWorld unavailable;unavailable.directory=entry.path();
             unavailable.name=entry.path().filename().string()+" [Unavailable]";

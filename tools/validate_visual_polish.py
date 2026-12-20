@@ -1,10 +1,16 @@
 """Run v2.20.2 visual polish and preserved regressions in isolated profiles."""
 import argparse,csv,json,os,subprocess,hashlib
 from pathlib import Path
-R=Path(__file__).resolve().parents[1];p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);p.add_argument('--phase',choices=['functional','release','generation','effects','particles','underwater'],required=True);a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
-driver=R/'build/v2202-validation/driver/Release/StabilityDriver.exe';demo_driver=R/'build/v2202-validation/demo-driver/Release/StabilityDriver.exe';full=R/'build/installed-release/Release/VoxelFrontier.exe';demo=R/'dist/VoxelFrontier-v2.20.2-Windows-Standalone.exe';results=[]
+R=Path(__file__).resolve().parents[1];p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);p.add_argument('--phase',choices=['functional','release','generation','effects','particles','underwater'],required=True)
+p.add_argument('--driver',type=Path,default=R/'build/v2202-validation/driver/Release/StabilityDriver.exe')
+p.add_argument('--demo-driver',type=Path,default=R/'build/v2202-validation/demo-driver/Release/StabilityDriver.exe')
+p.add_argument('--full',type=Path,default=R/'build/installed-release/Release/VoxelFrontier.exe')
+p.add_argument('--demo',type=Path,default=R/'dist/VoxelFrontier-v2.20.2-Windows-Standalone.exe')
+a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
+driver=a.driver.resolve();demo_driver=a.demo_driver.resolve();full=a.full.resolve();demo=a.demo.resolve();results=[]
 def run(name,exe,args):
- dest=out/name;dest.mkdir();profile=out/(name+'-profile');profile.mkdir();(profile/'voxel_settings.cfg').write_text('render_distance=2\nmusic_volume=0\n', encoding='utf-8');(profile/'.voxel_test_sandbox').touch();env=os.environ.copy();env['VOXEL_FRONTIER_DATA_DIR']=str(profile)
+ dest=out/name;dest.mkdir();profile=out/(name+'-profile');profile.mkdir();(profile/'voxel_settings.cfg').write_text('render_distance=2\nmaster_volume=0\nmusic_volume=0\n', encoding='utf-8');(profile/'.voxel_test_sandbox').touch()
+ temporary=dest/'tmp';temporary.mkdir();env=dict(os.environ,VOXEL_FRONTIER_DATA_DIR=str(profile),TEMP=str(temporary),TMP=str(temporary))
  args=[str(v).replace('{out}',str(dest)) for v in args];print('Running',name,flush=True)
  with (dest/'run.log').open('w') as f:code=subprocess.run([str(exe),*args],cwd=profile,env=env,stdout=f,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW).returncode
  results.append({'name':name,'exit':code,'exe_sha256':hashlib.sha256(exe.read_bytes()).hexdigest()});(out/'results.json').write_text(json.dumps(results,indent=2), encoding='utf-8')
@@ -31,7 +37,7 @@ elif a.phase=='effects':
  run('route-before',R/'build/v2202-validation/baseline-driver/Release/StabilityDriver.exe',['--village-route','{out}',30,8])
  run('route-after',driver,['--village-route','{out}',30,8])
 elif a.phase=='functional':
- for suite in ['village-tests','adventure-tests','adventure-review','subsystems','game','checkpoint','engine-tests','engine-stream-stress','automation','automation-stabilization','building','creative-ui','qol','farming']:
+ for suite in ['village-tests','adventure-tests','adventure-review','subsystems','game','checkpoint','engine-integrity','engine-graphics','engine-tests','engine-stream-stress','automation','automation-stabilization','building','creative-ui','qol','farming']:
   run(suite,driver,[] if suite=='subsystems' else ['--'+suite,'{out}'])
  run('legacy-building',driver,['--building-foundation',R/'tests/fixtures/building-v2151'])
 elif a.phase=='generation':

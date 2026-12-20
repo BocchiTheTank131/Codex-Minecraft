@@ -10,6 +10,19 @@
 #include <cmath>
 int runExpansionTests(int argc,char** argv) {
     const auto output=argc>2?std::filesystem::absolute(argv[2]):std::filesystem::current_path();
+    if (std::string(argv[1]) == "--generation-history") {
+        std::filesystem::create_directories(output);
+        const auto path = output / "chunk-hashes.csv";
+        World world;
+        world.writeOptimizationChunkHashes(path.string());
+        std::ifstream hashes(path);
+        std::size_t count = 0;
+        std::string row;
+        while (std::getline(hashes, row)) ++count;
+        if (count != 664 || !hashes.eof()) return 1;
+        std::cout << "Exported " << count - 1 << " historical V1–V22 chunk hashes" << std::endl;
+        return 0;
+    }
     if(std::string(argv[1])=="--generation-routes" && argc>3) {
         std::filesystem::create_directories(output);std::ifstream source(argv[3]);std::string line;
         if(!source)return 2;std::getline(source,line);
@@ -17,7 +30,7 @@ int runExpansionTests(int argc,char** argv) {
         result<<"seed,version,reachable_cells,reachable_biomes,nearest_other_biome_path,farthest_path\n";
         while(std::getline(source,line)) {
             std::istringstream row(line);std::vector<std::string> fields;std::string f;
-            while(std::getline(row,f,','))fields.push_back(f);if(fields.size()<10)return 3;
+            while(std::getline(row,f,','))fields.push_back(f);if(fields.size()<5)return 3;
             const auto seed=std::uint32_t(std::stoul(fields[0]));const auto version=unsigned(std::stoul(fields[1]));
             const int sx=int(std::floor(std::stof(fields[2]))),sz=int(std::floor(std::stof(fields[4])));
             World world(seed,version);constexpr int size=37,mid=size/2,spacing=64;

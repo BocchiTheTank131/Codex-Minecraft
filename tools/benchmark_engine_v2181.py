@@ -5,17 +5,27 @@ import argparse, ctypes, hashlib, json, os, subprocess, time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--phase',choices=['streaming','scenes','proxies','automation','traversal'],required=True)
-p.add_argument('--output',type=Path,required=True);p.add_argument('--repeats',type=int,default=2);p.add_argument('--distances',type=int,nargs='+');p.add_argument('--recovery-seconds',type=int,default=15);a=p.parse_args()
+p.add_argument('--output',type=Path,required=True);p.add_argument('--repeats',type=int,default=2);p.add_argument('--distances',type=int,nargs='+');p.add_argument('--recovery-seconds',type=int,default=15)
+p.add_argument('--baseline',type=Path,default=ROOT/'build/v2181-validation/baseline-instrumented/Release/VoxelFrontier.exe')
+p.add_argument('--candidate',type=Path,default=ROOT/'build/installed-release/Release/VoxelFrontier.exe')
+p.add_argument('--generator',type=int,default=23)
+p.add_argument('--flight-seconds',type=int,default=8)
+p.add_argument('--affinity',type=int,help='Logical CPUs to assign before streaming workers start')
+a=p.parse_args()
+if a.affinity is not None and (a.phase!='streaming' or a.affinity<1):
+ p.error('--affinity requires streaming and a positive processor count')
 out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
-old=ROOT/'build/v2181-validation/baseline-instrumented/Release/VoxelFrontier.exe'
-new=ROOT/'build/installed-release/Release/VoxelFrontier.exe'
+old=a.baseline.resolve()
+new=a.candidate.resolve()
 drivers={'old':ROOT/'build/v2181-validation/baseline-driver/Release/StabilityDriver.exe','new':ROOT/'build/v2181-validation/driver/Release/StabilityDriver.exe'}
-(out/'method.json').write_text(json.dumps({'phase':a.phase,'seed':20260917,'generator':23,'repeats':a.repeats,'distances':a.distances,'recovery_seconds':a.recovery_seconds,'binaries':{str(x):hashlib.sha256(x.read_bytes()).hexdigest() for x in (old,new,*drivers.values())},'note':'Common instrumented original source, no concurrent workloads. Affinity is a logical-CPU proxy, not physical low-end certification.'},indent=2), encoding='utf-8')
+executables=drivers.values() if a.phase in ('automation','traversal') else (old,new)
+(out/'method.json').write_text(json.dumps({'phase':a.phase,'seed':20260917,'generator':a.generator,'repeats':a.repeats,'distances':a.distances,'flight_seconds':a.flight_seconds,'recovery_seconds':a.recovery_seconds,'affinity':a.affinity,'binaries':{str(x):hashlib.sha256(x.read_bytes()).hexdigest() for x in executables},'note':'No concurrent workloads. Affinity is a logical-CPU proxy, not physical low-end certification.'},indent=2), encoding='utf-8')
 def run(name,exe,args,cpus=None,extra=None):
  dest=out/name;dest.mkdir();profile=out/(name+'-profile');profile.mkdir()
  (profile/'voxel_settings.cfg').write_text('terrain_lod=1\nocclusion_culling=1\nmusic_volume=0\nterrain_memory_budget=1\n' if cpus else 'terrain_lod=1\nocclusion_culling=1\nmusic_volume=0\n', encoding='utf-8')
  (profile/'.voxel_test_sandbox').touch()
- env=os.environ.copy();env['VOXEL_FRONTIER_DATA_DIR']=str(profile);env.update(extra or {})
+ temporary=dest/'tmp';temporary.mkdir()
+ env=dict(os.environ,VOXEL_FRONTIER_DATA_DIR=str(profile),TEMP=str(temporary),TMP=str(temporary));env.update(extra or {})
  args=[str(s).replace('{out}',str(dest)) for s in args]
  start=time.time();print('Starting',name,flush=True)
  with (dest/'run.log').open('w') as f:
@@ -31,7 +41,9 @@ def run(name,exe,args,cpus=None,extra=None):
     native.NtResumeProcess.argtypes=[ctypes.c_void_p];native.NtResumeProcess.restype=ctypes.c_long
     available=ctypes.c_size_t();system=ctypes.c_size_t();handle=ctypes.c_void_p(int(child._handle))
     if not kernel.GetProcessAffinityMask(handle,ctypes.byref(available),ctypes.byref(system)):raise ctypes.WinError(ctypes.get_last_error())
-    bits=[i for i in range(64) if available.value&(1<<i)];mask=sum(1<<i for i in bits[:cpus])
+    bits=[i for i in range(64) if available.value&(1<<i)]
+    if len(bits)<cpus:raise RuntimeError(f'Requested {cpus} logical CPUs, available {len(bits)}')
+    mask=sum(1<<i for i in bits[:cpus])
     if not kernel.SetProcessAffinityMask(handle,mask):raise ctypes.WinError(ctypes.get_last_error())
     if native.NtResumeProcess(handle)<0:raise RuntimeError('Unable to resume benchmark child')
    except BaseException:
@@ -41,11 +53,11 @@ def run(name,exe,args,cpus=None,extra=None):
  if result:raise RuntimeError((name,result))
  print('Completed',name,round(time.time()-start,2),flush=True)
 def order(repeat):return [('old',old),('new',new)] if repeat%2==0 else [('new',new),('old',old)]
-base=['--generator=23','--seed=20260917']
+base=[f'--generator={a.generator}','--seed=20260917']
 if a.phase=='streaming':
  for rd in (a.distances or (8,16,32,64)):
   for repeat in range(a.repeats if rd<64 else 1):
-   for variant,exe in order(repeat):run(f'{variant}-rd{rd}-{repeat}',exe,base+['--streaming-benchmark={out}',f'--streaming-rd={rd}','--streaming-flight-seconds=8',f'--streaming-recovery-seconds={a.recovery_seconds}'])
+   for variant,exe in order(repeat):run(f'{variant}-rd{rd}-{repeat}',exe,base+['--streaming-benchmark={out}',f'--streaming-rd={rd}',f'--streaming-flight-seconds={a.flight_seconds}',f'--streaming-recovery-seconds={a.recovery_seconds}'],cpus=a.affinity)
 elif a.phase=='scenes':
  for rd in (a.distances or (8,16,32)):
   for repeat in range(a.repeats):

@@ -82,7 +82,7 @@ void Villages::advance(float dt,World& w){if(!std::isfinite(dt)||dt<=0)return;ac
 }
 glm::vec3 Villages::destination(std::uint32_t id,float time,bool shelter,bool danger){auto n=npc(id);if(!n)return {};auto v=village(n->village);
  const float t=WorldTime::wrap(time);n->routine=danger?4:shelter?3:t>=700?2:t>=480?1:0;
- if(v&&v->seconds>=n->restockAt){if(v->supply>=4){for(auto& s:n->stock)s=std::min(6,int(s)+1);v->supply-=4;}n->restockAt=v->seconds+300;}
+ if(v&&v->seconds>=n->restockAt){if(v->supply>=4){for(auto& s:n->stock)s=std::uint8_t(std::min(6,int(s)+1));v->supply-=4;}n->restockAt=v->seconds+300;}
  if(danger&&v)v->threatUntil=std::min(MaxClock,v->seconds+20);
  if(n->routine>=2)return glm::vec3(n->home)+glm::vec3(.5f,.01f,.5f);
  if(v&&(v->projects&2)&&n->job==VillageJob::Merchant&&n->routine==0)return glm::vec3(v->projectOrigin[1])+glm::vec3(.5f,1.01f,2.5f);
@@ -91,7 +91,7 @@ glm::vec3 Villages::destination(std::uint32_t id,float time,bool shelter,bool da
 bool Villages::trade(std::uint32_t id,int row,Inventory& inv,std::string& msg){auto n=npc(id);if(!n||n->dead||row<0||row>=5){msg="Villager unavailable";return false;}auto v=village(n->village);if(row==4&&(!v||!(v->projects&2))){msg="Build the community stall to unlock this offer";return false;}if(n->trades>=1000000000){msg="Lifetime trade limit reached";return false;}if(n->routine>=2){msg="Resting, sheltering or fleeing; return during work hours";return false;}if(!n->stock[row]){msg="Out of stock / replenishment needs village supplies and active time";return false;}
  auto o=pricedOffer(id,row);
  if(!exchange(inv,o.input,o.cost,{o.output,o.count,Inventory::maxDurability(o.output)},msg))return false;
- --n->stock[row];++n->trades;if(v){v->supply=std::min(256,int(v->supply)+2);if(v->tradeReputation<10){++v->tradeReputation;v->reputation=std::min(100,int(v->reputation)+1);}}
+ --n->stock[row];++n->trades;if(v){v->supply=std::uint16_t(std::min(256,int(v->supply)+2));if(v->tradeReputation<10){++v->tradeReputation;v->reputation=std::int16_t(std::min(100,int(v->reputation)+1));}}
  msg="Trade complete / stock updated";return true;
 }
 bool Villages::request(std::uint32_t id,int row,int action,Inventory& inv,Player& p,std::string& msg){auto n=npc(id);auto v=n?village(n->village):nullptr;if(!v||n->dead||row<0||row>=3||action<0||action>3){msg="No village request available";return false;}
@@ -102,14 +102,14 @@ bool Villages::request(std::uint32_t id,int row,int action,Inventory& inv,Player
  auto o=objective(q.kind);if(q.kind==3&&!q.progress){msg="Help during a witnessed village threat: defeat a nearby hostile";return false;}
  if(q.kind==2&&!(v->projects&1)){msg="Complete funded Village Repairs, then claim this request";return false;}
  if(!exchange(inv,q.kind==2?Item::None:o.input,q.kind==2?0:o.cost,{o.output,o.count,Inventory::maxDurability(o.output)},msg))return false;
- q.status=2;++v->completedRequests;v->reputation=std::min(100,int(v->reputation)+8);v->supply=std::min(256,int(v->supply)+8);p.addExperience(4);msg="Request complete / +8 reputation / +4 XP";return true;
+ q.status=2;++v->completedRequests;v->reputation=std::int16_t(std::min(100,int(v->reputation)+8));v->supply=std::uint16_t(std::min(256,int(v->supply)+8));p.addExperience(4);msg="Request complete / +8 reputation / +4 XP";return true;
 }
 bool Villages::contribute(std::uint32_t id,int project,Inventory& inv,std::string& msg){auto n=npc(id);auto v=n?village(n->village):nullptr;if(!v||n->dead||project<0||project>1||(v->projects&(1<<project))){msg="Project unavailable or already complete";return false;}auto cost=costs(project);auto mat=materials(project);Inventory copy=inv;auto funding=v->funding[project];bool changed=false;
- for(int i=0;i<2;++i){int amount=std::min(cost[i]-funding[i],available(copy,mat[i]));if(amount>0){if(!exchange(copy,mat[i],amount,{},msg))return false;funding[i]+=amount;changed=true;}}
+ for(int i=0;i<2;++i){int amount=std::min(cost[i]-funding[i],available(copy,mat[i]));if(amount>0){if(!exchange(copy,mat[i],amount,{},msg))return false;funding[i]=std::uint16_t(funding[i]+amount);changed=true;}}
  if(!changed){msg="No needed materials in unlocked slots / project may be fully funded";return false;}
  inv=std::move(copy);v->funding[project]=funding;msg="Contribution retained / confirm construction separately";return true;
 }
-void Villages::attacked(std::uint32_t id,bool killed){auto n=npc(id);auto v=n?village(n->village):nullptr;if(!v)return;if(killed||v->seconds>=v->penaltyAt){v->reputation=std::max(-100,int(v->reputation)-(killed?20:5));v->penaltyAt=v->seconds+2;}if(killed)n->dead=true;}
+void Villages::attacked(std::uint32_t id,bool killed){auto n=npc(id);auto v=n?village(n->village):nullptr;if(!v)return;if(killed||v->seconds>=v->penaltyAt){v->reputation=std::int16_t(std::max(-100,int(v->reputation)-(killed?20:5)));v->penaltyAt=v->seconds+2;}if(killed)n->dead=true;}
 void Villages::assistance(glm::vec3 p){for(auto& e:villages_){auto& v=e.second;if(v.threatUntil<=v.seconds||glm::length(glm::vec2(p.x-v.center.x,p.z-v.center.z))>72)continue;for(auto& q:v.requests)if(q.kind==3&&q.status==1)q.progress=1;}}
 
 VillageOffer Villages::pricedOffer(std::uint32_t id,int row)const{auto n=npc(id);auto o=offer(n?n->job:VillageJob::Merchant,row);if(n&&n->variant&&n->job==VillageJob::Farmer&&row==1){o.output=Item::Beetroot;o.count=6;}auto v=n?village(n->village):nullptr;if(v&&o.cost>=8){if(v->reputation>=20)o.cost-=v->reputation>=75?2:1;else if(v->reputation<0)o.cost+=2;}return o;}
@@ -147,10 +147,10 @@ bool Villages::construct(std::uint32_t id,int project,World& w,SurvivalWorld& mo
   auto overlap=[](glm::vec3 a,glm::vec3 b,glm::vec3 c,glm::vec3 d){return a.x<d.x&&b.x>c.x&&a.y<d.y&&b.y>c.y&&a.z<d.z&&b.z>c.z;};
   if((!player.isSpectator()&&overlap(low,high,player.aabbMinimum(),player.aabbMaximum()))||mobs.anyMobIntersects(low,high)){msg="Player or villager in the way / funding retained";return false;}before.push_back({p,w.getBlock(p.x,p.y,p.z)});}
  if(!w.automationBatch(before,edits)){msg="Construction rejected / funding retained";return false;}
- v->projects|=1<<project;v->projectOrigin[project]=edits.front().first;v->reputation=std::min(100,int(v->reputation)+12);v->supply=std::min(256,int(v->supply)+16);player.addExperience(6);msg="Construction complete / +12 reputation / +6 XP";return true;
+ v->projects|=1<<project;v->projectOrigin[project]=edits.front().first;v->reputation=std::int16_t(std::min(100,int(v->reputation)+12));v->supply=std::uint16_t(std::min(256,int(v->supply)+16));player.addExperience(6);msg="Construction complete / +12 reputation / +6 XP";return true;
 }
 void Villages::damageProperty(glm::ivec3 p){for(auto& e:villages_){auto& v=e.second;bool owned=false;for(int i=0;i<2;++i)if(v.projects&(1<<i)){auto o=v.projectOrigin[i];owned|=i? p.x>=o.x&&p.x<=o.x+1&&p.z>=o.z&&p.z<=o.z+1&&p.y>=o.y&&p.y<=o.y+3:p==o;}
- if(owned&&v.seconds>=v.penaltyAt){v.reputation=std::max(-100,int(v.reputation)-3);v.penaltyAt=v.seconds+5;}}
+ if(owned&&v.seconds>=v.penaltyAt){v.reputation=std::int16_t(std::max(-100,int(v.reputation)-3));v.penaltyAt=v.seconds+5;}}
 }
 std::vector<std::string> Villages::lines(std::uint32_t id,int tab)const{auto n=npc(id);if(!n)return {"Villager unavailable"};auto v=village(n->village);std::vector<std::string> out;
  if(tab==0){for(int i=0;i<5;++i){auto o=pricedOffer(id,i);out.push_back(std::to_string(o.cost)+" "+itemDefinition(o.input).displayName+" -> "+std::to_string(o.count)+" "+itemDefinition(o.output).displayName+" / STOCK "+std::to_string(n->stock[i])+(i==4&&(!v||!(v->projects&2))?" / NEEDS STALL":""));}}

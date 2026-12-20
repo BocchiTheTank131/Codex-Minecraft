@@ -75,10 +75,20 @@ bool selfTest(const std::string& directory,std::string& report) {
         if(!saved){++recoveredFailures;std::this_thread::sleep_for(std::chrono::milliseconds(5*(1<<attempt)));} // Test driver only; gameplay uses frame deadlines.
     }check(saved,"rapid paired saves exhausted bounded recovery");}
     std::cout<<"Rapid checkpoint transient failures recovered="<<recoveredFailures<<'\n';
-    std::future<bool> asynchronous;
-    {Checkpoint batch(journal);check(put(file,"immutable")&&put(navigation,"immutable"),"async capture");asynchronous=batch.commitAsync();}
-    check(asynchronous.get()&&verifyCheckpoint(fs::absolute(directory).string())&&get(file)=="immutable"&&get(navigation)=="immutable","immutable async checkpoint");
-    report="Save reliability: held Windows delete locks reproduced; failures return false, old data retained, release/retry succeeds; interrupted paired rollback, 400 concurrent writes and 200 paired checkpoints passed";
+    std::future<bool> completion;
+    std::future_status statusWhileOwningBatch;
+    {
+        Checkpoint batch(journal);
+        check(put(file,"immutable") && put(navigation,"immutable"),"legacy checkpoint staging");
+        completion=batch.commitAsync();
+        statusWhileOwningBatch=completion.wait_for(std::chrono::seconds(1));
+        // Leave the scope before asserting, so the original implementation
+        // can release its writer locks and exit instead of hanging the test.
+    }
+    check(statusWhileOwningBatch==std::future_status::ready,"legacy commit future completes while the checkpoint still owns its locks");
+    check(completion.get() && verifyCheckpoint(fs::absolute(directory).string()) &&
+          get(file)=="immutable" && get(navigation)=="immutable","legacy commit produces a complete verified checkpoint");
+    report="Save reliability: held Windows delete locks reproduced; failures return false, old data retained, release/retry succeeds; interrupted paired rollback, 400 concurrent writes, 200 paired checkpoints and live-batch commit completion passed";
     return true;
 }
 }

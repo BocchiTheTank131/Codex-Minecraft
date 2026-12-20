@@ -56,7 +56,7 @@ void InputManager::pollEvents() {
 
     glfwPollEvents();
 
-    for (int key = 0; key <= GLFW_KEY_LAST && key < KeyCount; ++key) {
+    for (int key = GLFW_KEY_SPACE; key <= GLFW_KEY_LAST && key < KeyCount; ++key) {
         keys_[key] = glfwGetKey(window_, key) == GLFW_PRESS;
     }
     for (int button = 0; button <= GLFW_MOUSE_BUTTON_LAST && button < MouseButtonCount; ++button) {
@@ -81,7 +81,7 @@ bool InputManager::actionPressed(ControlAction action) const {
 }
 
 int InputManager::firstPressedKey() const {
-    for (int key = 0; key <= GLFW_KEY_LAST && key < KeyCount; ++key) {
+    for (int key = GLFW_KEY_SPACE; key <= GLFW_KEY_LAST && key < KeyCount; ++key) {
         if (keyPressed(key)) return key;
     }
     return -1;

@@ -60,8 +60,8 @@ public:
     bool ready() const;
     bool permanentFailure() const;
     const std::string& failureReason() const;
-    // All live state has already serialized into private staged files. Only the
-    // immutable bytes and commit metadata cross the worker boundary.
+    // Compatibility entry point for pre-staged files. Commits on the owning
+    // thread and returns a ready future. Use commitSnapshotAsync for background I/O.
     std::future<bool> commitAsync(std::shared_ptr<CommitStatus> status = {});
     Checkpoint(const Checkpoint&)=delete;
     Checkpoint& operator=(const Checkpoint&)=delete;

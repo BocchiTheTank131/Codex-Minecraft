@@ -12,7 +12,7 @@ struct Node { Point p; float c; int dx=0,dz=0; bool directed=false; int discharg
 using Edge=Reach;
 struct Lake {Point p; float radius,level;};
 struct Tile { int x,z; std::vector<Edge> edges; std::vector<Lake> lakes; };
-struct Cache { std::uint32_t seed=0; bool initialized=false; std::unordered_map<std::uint64_t,Node> nodes; std::vector<Tile> tiles; };
+struct Cache { std::uint32_t seed=0; bool initialized=false; CoastModel model=CoastModel::Original; std::unordered_map<std::uint64_t,Node> nodes; std::vector<Tile> tiles; };
 thread_local Cache cache;
 int floorCell(int x) {return int(std::floor(double(x)/Spacing));}
 std::uint64_t key(int x,int z) {return (std::uint64_t(std::uint32_t(x))<<32)|std::uint32_t(z);}
@@ -128,8 +128,11 @@ Tile build(int cx,int cz,const std::function<Ground(int,int)>& ground) {
  return tile;
 }
 }
-Sample sample(int x,int z,std::uint32_t seed,const std::function<Ground(int,int)>& ground,float terrainHeight) {
- if(!cache.initialized||cache.seed!=seed){cache.nodes.clear();cache.tiles.clear();cache.nodes.reserve(8192);cache.tiles.reserve(16);cache.seed=seed;cache.initialized=true;}
+Sample sample(int x,int z,std::uint32_t seed,const std::function<Ground(int,int)>& ground,float terrainHeight,CoastModel model) {
+ if(!cache.initialized||cache.seed!=seed||cache.model!=model){
+  cache.nodes.clear();cache.tiles.clear();cache.nodes.reserve(8192);cache.tiles.reserve(16);
+  cache.seed=seed;cache.model=model;cache.initialized=true;
+ }
  const int cx=floorCell(x),cz=floorCell(z);
  auto found=std::find_if(cache.tiles.begin(),cache.tiles.end(),[&](const Tile& t){return t.x==cx&&t.z==cz;});
  if(found==cache.tiles.end()) {

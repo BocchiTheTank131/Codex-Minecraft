@@ -1,8 +1,11 @@
 #include "Game.h"
 #include "Player.h"
+#include "Persistence.h"
 #include "Transportation.h"
 #include "Weather.h"
 #include "SaveFile.h"
+#include "Renderer.h"
+#include "TerrainVertex.h"
 #include <GLFW/glfw3.h>
 #include <chrono>
 #include <algorithm>
@@ -11,6 +14,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 
@@ -24,13 +28,16 @@ class EngineOptimizationTest {
         auto g=std::make_unique<Game>();char app[]="EngineHarness",seed[]="--seed=20260917",version[]="--generator=23";char* args[]={app,seed,version};
         if(!g->initialize(3,args))throw std::runtime_error("Engine fixture initialization");
         glfwHideWindow(g->window_);g->settings_.renderDistance=2;g->settings_.simulationDistance=2;
-        g->playSavedWorld(WorldLibrary::create("Engine fixture",20260917,GameMode::Survival,true));
+        if (Persistence::enabled()) {
+            g->playSavedWorld(WorldLibrary::create("Engine fixture",20260917,GameMode::Survival,true));
+        } else {
+            g->createWorldAndSystems();
+            g->ui_.resumeGame();
+        }
         check(g->world_!=nullptr,"isolated_world");
         // This fixture isolates capture/codec work. Foreground traversal tests
         // separately keep streaming, physics, rendering and simulation active.
-        if(freezeWorkers){auto& world=*g->world_;world.stopping_=true;world.generationCv_.notify_all();world.meshCv_.notify_all();
-        for(auto& worker:world.workers_)if(worker.joinable())worker.join();
-        for(auto& worker:world.meshWorkers_)if(worker.joinable())worker.join();}
+        if(freezeWorkers)g->world_->stopStreamingWorkers();
         return g;
     }
     static void populate(Game& g,int count) {
@@ -66,8 +73,175 @@ class EngineOptimizationTest {
 public:
     static int run(int argc,char** argv) {
         const auto out=std::filesystem::absolute(argc>2?argv[2]:"engine-evidence");std::filesystem::create_directories(out);
+        if(std::string(argv[1])=="--engine-integrity") {
+            int failures=0;
+            auto expect=[&](bool ok,const char* name) {
+                std::cout<<"engine "<<name<<" passed="<<ok<<std::endl;
+                if(!ok)++failures;
+            };
+            GameSettings settings;
+            settings.creativeFavorites={1,2};
+            std::ofstream("malformed.cfg")<<"key_0oops=88\nkey_1=12\nvsync=0oops\ncreative_favorites=3,bad\nrender_distance=9\n";
+            expect(settings.load("malformed.cfg") && settings.controls==defaultControlBindings() &&
+                   settings.vsync && settings.creativeFavorites==std::vector<int>{1,2} &&
+                   settings.renderDistance==9,"reject_malformed_preferences_independently");
+            expect(!settings.bindControl(ControlAction::Forward,1),"reject_unpollable_key");
+            if(!Persistence::enabled())return failures!=0;
+
+            auto put=[](const std::string& name,const char* value) {
+                return SaveFile::write(name,std::ios::binary,[&](std::ofstream& f){f<<value;return bool(f);});
+            };
+            const auto file=std::filesystem::absolute("data.test").string();
+            check(put(file,"original"),"create_original");
+            {
+                SaveFile::Checkpoint txn("save.checkpoint");
+                check(put(file,"new"),"stage_record");
+                const bool rejected=!SaveFile::write(file,std::ios::binary,[](std::ofstream& f){f<<"partial";return false;});
+                expect(rejected && !txn.commit() && bytes(file)=="original","failed_restage_cannot_commit_partial_file");
+            }
+            std::filesystem::create_directory("journal");
+            const auto keep=std::filesystem::absolute("journal/keep.test").string();
+            check(put(keep,"keep"),"create_journal_record");
+            std::ofstream("journal/save.checkpoint")<<"VXCHECK1 1\n"<<std::quoted(keep)<<" 0\ntrailing\n";
+            expect(!SaveFile::recover("journal/save.checkpoint") && bytes(keep)=="keep","reject_trailing_journal_before_rollback");
+            std::ofstream("journal/save.checkpoint")<<"VXCHECK1 2\n"<<std::quoted(keep)<<" 0\n"<<std::quoted(keep)<<" 0\n";
+            expect(!SaveFile::recover("journal/save.checkpoint") && bytes(keep)=="keep","reject_duplicate_journal_before_rollback");
+            std::filesystem::create_directory("merged");
+            {
+                SaveFile::Checkpoint txn("merged/save.checkpoint");
+                for(int i=0;i<15;++i)check(put("merged/"+std::to_string(i),"data"),"stage_manifest_component");
+                check(txn.commit(),"commit_first_manifest");
+            }
+            {
+                SaveFile::Checkpoint txn("merged/save.checkpoint");
+                check(put("merged/15","data") && put("merged/16","data"),"stage_additional_components");
+                expect(!txn.commit() && !std::filesystem::exists("merged/15") &&
+                       SaveFile::verifyCheckpoint("merged"),"merged_manifest_respects_reader_limit");
+            }
+#ifdef _WIN32
+            const auto world=WorldLibrary::create("Interrupted metadata",42,GameMode::Survival);
+            std::filesystem::rename(world.directory/"world.info",world.directory/"world.info.replace-old");
+            const auto listed=WorldLibrary::list();
+            expect(listed.size()==1 && listed.front().name==world.name && listed.front().loadError.empty() &&
+                   SaveFile::verifyCheckpoint(world.directory.string()),"recover_missing_world_info_during_listing");
+#endif
+            std::filesystem::create_directory("bad");
+            std::filesystem::create_directory("bad/checkpoint.manifest");
+            bool refused=false;
+            try {refused=!SaveFile::verifyCheckpoint("bad");} catch(const std::filesystem::filesystem_error&) {}
+            expect(refused,"invalid_manifest_type_returns_failure");
+
+            Transportation saved({2,80,2}),live({1,80,1});
+            const auto id=saved.createMap({2,80,2});
+            saved.maps_.front().pixels[0]=0xff010203;
+            check(saved.save("map.vtn",42),"save_sparse_map");
+            live.createMap({1,80,1});
+            live.refreshMap(id);
+            live.surveyComplete_=true;
+            expect(live.load("map.vtn",42) && !live.refreshing(id) && !live.surveyComplete_,"reload_clears_old_map_work");
+            auto data=bytes("map.vtn");
+            // One sparse pixel followed by the empty waypoint count.
+            data.replace(data.size()-8,4,4,'\0');
+            std::ofstream("broken.vtn",std::ios::binary).write(data.data(),data.size());
+            expect(!live.load("broken.vtn",42) && live.map(id) && live.map(id)->pixels[0]==0xff010203,
+                   "reject_empty_sparse_pixel_without_mutation");
+            return failures!=0;
+        }
+        if(std::string(argv[1])=="--engine-input"){
+            check(glfwInit()==GLFW_TRUE,"input_glfw_init");
+            glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
+            glfwWindowHint(GLFW_CLIENT_API,GLFW_NO_API);
+            GLFWwindow* window=glfwCreateWindow(64,64,"Input fixture",nullptr,nullptr);
+            check(window!=nullptr,"input_window");
+            InputManager input;input.attach(window);
+            static int glfwErrors=0;
+            const auto previous=glfwSetErrorCallback([](int,const char*){++glfwErrors;});
+            const auto start=Clock::now();
+            for(int frame=0;frame<4000;++frame)input.pollEvents();
+            const auto milliseconds=elapsed(start);
+            glfwSetErrorCallback(previous);
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            std::cout<<"input polls=4000 errors="<<glfwErrors<<" milliseconds="<<milliseconds<<'\n';
+            check(glfwErrors==0&&!input.keyDown(0)&&!input.keyPressed(0),"poll_input_without_glfw_errors");
+            return 0;
+        }
         const std::string mode=argv[1];auto g=open(mode!="--engine-stream-stress");
-        if(mode=="--engine-stream-stress") {
+        if(mode=="--engine-graphics") {
+            glClearColor(.25f,.5f,.75f,1.f);
+            glViewport(3,4,201,202);
+            GLint framebuffer=0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&framebuffer);
+            auto restored=[&]{
+                GLfloat color[4]{};GLint viewport[4]{},current=0;
+                glGetFloatv(GL_COLOR_CLEAR_VALUE,color);
+                glGetIntegerv(GL_VIEWPORT,viewport);
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&current);
+                return color[0]==.25f && color[1]==.5f && color[2]==.75f && color[3]==1.f &&
+                       viewport[0]==3 && viewport[1]==4 && viewport[2]==201 && viewport[3]==202 &&
+                       current==framebuffer && glGetError()==GL_NO_ERROR;
+            };
+            bool rejected=false;
+            try {validateTerrainPackingGpu("invalid","invalid",0);}
+            catch(const std::runtime_error& e){rejected=std::string(e.what()).find("compilation failed")!=std::string::npos;}
+            check(rejected && restored(),"shader_failure_restores_gl_state");
+            check(g->renderer_->validateTerrainPacking() && restored(),"terrain_equivalence_and_gl_state");
+        } else if(mode=="--engine-stream-jobs") {
+            auto& world = *g->world_;
+            auto& chunk = *world.chunks_.begin()->second;
+            const auto key = World::chunkKey(chunk.x, chunk.z);
+            const auto previousVertices = chunk.opaqueVertexCount;
+            check(previousVertices > 0, "mesh_fixture_has_previous_gpu_mesh");
+            world.markDirty(chunk.x, chunk.z, true);
+            World::MeshOutput rejected;
+            rejected.x = chunk.x;
+            rejected.z = chunk.z;
+            rejected.identity = chunk.meshIdentity;
+            rejected.revision = chunk.meshRevision;
+            rejected.epoch = world.meshEpoch_;
+            rejected.opaque.emplace_back();
+            rejected.opaque.back().normal = {.5f, .5f, 0.f};
+            World::packWorkerMesh(rejected);
+            check(bool(rejected.packingFailure), "packing_exception_contained");
+            world.pendingMeshKeys_[key] = chunk.meshIdentity;
+            world.completedMeshes_.push_back(std::move(rejected));
+            world.uploadCompletedMeshes(1);
+            check(chunk.opaqueVertexCount == previousVertices && world.pendingMeshKeys_.count(key) == 0 &&
+                  world.dirtySet_.count(key) == 0 && world.streamingDiagnostics().failedMeshes == 1,
+                  "packing_failure_preserves_mesh_and_retires_work");
+            world.markDirty(chunk.x, chunk.z, true);
+            check(world.dirtySet_.count(key) == 1, "new_revision_can_remesh");
+            auto fresh = World::buildMesh(world.captureMeshInput(chunk.x, chunk.z));
+            World::packWorkerMesh(fresh);
+            check(!fresh.packingFailure, "valid_mesh_can_pack_after_failure");
+            world.pendingMeshKeys_[key] = chunk.meshIdentity;
+            world.completedMeshes_.push_back(std::move(fresh));
+            world.uploadCompletedMeshes(1);
+            check(chunk.opaqueVertexCount > 0 && world.dirtySet_.count(key) == 0 &&
+                  world.streamingDiagnostics().failedMeshes == 1, "retry_uploads_valid_revision");
+
+            for (int round = 0; round < 24; ++round) {
+                World idle(991, 23);
+                idle.setStreamingQuality(ChunkStreamingQuality::Low);
+                idle.stopStreamingWorkers();
+                const auto joined = [](const auto& worker) { return !worker.joinable(); };
+                check(std::all_of(idle.workers_.begin(), idle.workers_.end(), joined) &&
+                      std::all_of(idle.meshWorkers_.begin(), idle.meshWorkers_.end(), joined),
+                      "idle_workers_join");
+            }
+            try {
+                throw std::runtime_error("synthetic worker failure");
+            } catch (...) {
+                world.reportWorkerFailure("generation");
+            }
+            bool surfaced = false;
+            try {
+                world.updateStreaming(g->player_->position(), 2);
+            } catch (const std::runtime_error& error) {
+                surfaced = std::string(error.what()).find("generation worker: synthetic worker failure") != std::string::npos;
+            }
+            check(surfaced && glGetError() == GL_NO_ERROR, "worker_error_reported_on_main_thread");
+        } else if(mode=="--engine-stream-stress") {
             populate(*g,50000);const auto saved=g->activeWorld_;
             g->setGameMode(GameMode::Spectator);g->settings_.renderDistance=8;g->world_->setRenderDistance(8);
             const int cycles=argc>3?std::clamp(std::stoi(argv[3]),1,64):24;

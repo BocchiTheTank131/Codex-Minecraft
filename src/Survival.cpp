@@ -104,19 +104,24 @@ bool same(Item item, const ItemStack& s) {
     return !s.empty() && s.item == item;
 }
 bool raySphere(const glm::vec3& o,
-               const glm::vec3& direction,
+               const glm::vec3& ray,
                const glm::vec3& center,
                float reach,
                float radius,
                float& along) {
-    glm::vec3 d = glm::normalize(direction), delta = center - o;
-    along = glm::dot(delta, d);
-    return along >= 0 && along <= reach && glm::length(delta - d * along) <= radius;
+    const glm::vec3 delta = center - o;
+    const float projection = glm::dot(delta, ray);
+    const glm::vec3 perpendicular = delta - ray * projection;
+    const float discriminant = radius * radius - glm::dot(perpendicular, perpendicular);
+    if (discriminant < 0) return false;
+    const float halfChord = std::sqrt(discriminant);
+    if (projection + halfChord < 0) return false;
+    along = std::max(0.f, projection - halfChord);
+    return along <= reach;
 }
-bool rayBox(const glm::vec3& origin, const glm::vec3& direction,
+bool rayBox(const glm::vec3& origin, const glm::vec3& ray,
             const glm::vec3& minimum, const glm::vec3& maximum,
             float reach, float& along) {
-    const glm::vec3 ray = glm::normalize(direction);
     float nearT = 0.0f, farT = reach;
     for (int axis = 0; axis < 3; ++axis) {
         if (std::abs(ray[axis]) < 0.00001f) {
@@ -1955,7 +1960,7 @@ void SurvivalWorld::spawnNearbyAnimals(World& world, const glm::vec3& playerPosi
         }
         if (!valid)
             continue;
-        if (hostile && !world.biomeClimateAt(x,z,feetY).naturalHostiles) continue;
+        if (hostile && !world.biomeClimateAt(x,z,float(feetY)).naturalHostiles) continue;
         if (hostile && billboardTouchesSolid(
                 world, {x + .5f, feetY + .01f, z + .5f}))
             continue;
@@ -1995,61 +2000,50 @@ void SurvivalWorld::spawnNearbyAnimals(World& world, const glm::vec3& playerPosi
     if (passiveSpawned > 0)
         passiveSpawnCooldown_ = PassiveSpawnCooldown;
 }
-int SurvivalWorld::targetedAnimal(const glm::vec3& o, const glm::vec3& d, float reach) const {
-    int best = -1;
-    float bestT = std::numeric_limits<float>::max();
+MobTarget SurvivalWorld::targetedAnimal(const glm::vec3& origin, const glm::vec3& direction, float reach) const {
+    MobTarget best;
+    const float lengthSquared = glm::dot(direction, direction);
+    if (lengthSquared < 1e-12f || !std::isfinite(lengthSquared) || reach < 0 || !std::isfinite(reach)) return best;
+    const glm::vec3 ray = direction / std::sqrt(lengthSquared);
     for (int i = 0; i < static_cast<int>(animals_.size()); ++i) {
-        const auto& a = animals_[i];
-        if (a.deathTimer > 0)
-            continue;
-        float t;
-        const bool billboard = isBillboard(a.type);
-        const bool livestock=a.type==AnimalType::Pig||a.type==AnimalType::Cow;
-        const auto bounds=livestock?livestockModelBounds(a.position,a.age<0?.55f:1,a.modelYaw,a.type==AnimalType::Cow):RenderCuboid{};
-        const bool hit = livestock?rayBox(o,d,bounds.center-bounds.size*.5f,bounds.center+bounds.size*.5f,reach,t):a.type==AnimalType::Villager
-            ? rayBox(o,d,a.position+glm::vec3(-.3f,0,-.3f),a.position+glm::vec3(.3f,1.6f,.3f),reach,t)
-            : billboard
-            ? rayBox(o, d, a.position + glm::vec3(-BillboardMobHalfWidth, 0, -BillboardMobHalfWidth),
-                     a.position + glm::vec3(BillboardMobHalfWidth, BillboardMobHeight,
-                                            BillboardMobHalfWidth), reach, t)
-            : raySphere(o, d, a.position + glm::vec3(0, .55f, 0),
-                        reach, a.age < 0 ? .38f : .68f, t);
-        if (hit &&
-            t < bestT) {
-            best = i;
-            bestT = t;
+        const Animal& a = animals_[i];
+        if (a.deathTimer != 0 || a.health <= 0) continue;
+        // Reject distant candidates before computing shape poses. Two blocks
+        // cover every supported center offset and radius, including livestock.
+        const glm::vec3 offset = a.position - origin;
+        const float limit = (best.valid() ? best.distance : reach) + 2.f;
+        if (glm::dot(offset, offset) > limit * limit) continue;
+
+        float distance;
+        glm::vec3 center;
+        bool hit;
+        if (a.type == AnimalType::Pig || a.type == AnimalType::Cow ||
+            a.type == AnimalType::Villager || a.type == AnimalType::Pillager || isBillboard(a.type)) {
+            const RenderCuboid bounds = mobOutline(i);
+            center = bounds.center;
+            hit = rayBox(origin, ray, center - bounds.size * .5f, center + bounds.size * .5f, reach, distance);
+        } else {
+            center = a.position + glm::vec3(0, .55f, 0);
+            hit = raySphere(origin, ray, center, reach, a.age < 0 ? .38f : .68f, distance);
         }
+        if (hit && (!best.valid() || distance < best.distance)) best = {i, distance, center};
     }
     return best;
 }
+MobTarget SurvivalWorld::raycastMobBeforeBlock(const glm::vec3& origin, const glm::vec3& direction,
+                                              float reach, float blockDistance) const {
+    const MobTarget hit = targetedAnimal(origin, direction, std::min(reach, blockDistance));
+    return hit.valid() && hit.distance < blockDistance ? hit : MobTarget{};
+}
+
 MobTarget SurvivalWorld::raycastMob(const glm::vec3& o,
                                     const glm::vec3& d,
                                     float reach,
                                     const World& w,
                                     float blockDistance) const {
-    MobTarget result;
-    int i = targetedAnimal(o, d, std::min(reach, blockDistance));
-    if (i < 0)
-        return result;
-    float along = 0;
-    const bool billboard = isBillboard(animals_[i].type);
-    glm::vec3 center = animals_[i].position + glm::vec3(
-        0, animals_[i].type==AnimalType::Villager ? .8f : billboard ? BillboardMobHeight * .5f : .55f, 0);
-    if(animals_[i].type==AnimalType::Pig||animals_[i].type==AnimalType::Cow){auto b=livestockModelBounds(animals_[i].position,animals_[i].age<0?.55f:1,animals_[i].modelYaw,animals_[i].type==AnimalType::Cow);center=b.center;rayBox(o,d,b.center-b.size*.5f,b.center+b.size*.5f,reach,along);}
-    else if(animals_[i].type==AnimalType::Villager)
-        rayBox(o,d,animals_[i].position+glm::vec3(-.3f,0,-.3f),animals_[i].position+glm::vec3(.3f,1.6f,.3f),reach,along);
-    else if (billboard)
-        rayBox(o, d, animals_[i].position +
-               glm::vec3(-BillboardMobHalfWidth, 0, -BillboardMobHalfWidth),
-               animals_[i].position +
-               glm::vec3(BillboardMobHalfWidth, BillboardMobHeight, BillboardMobHalfWidth),
-               reach, along);
-    else
-        raySphere(o, d, center, reach, .7f, along);
+    const MobTarget result = targetedAnimal(o, d, std::min(reach, blockDistance));
     RayHit obstruction;
-    if (w.raycast(o, d, along, obstruction) && obstruction.distance + 0.05f < along)
-        return result;
-    result = {i, along, center};
+    if (result.valid() && w.raycast(o, d, result.distance, obstruction)) return {};
     return result;
 }
 AttackResult
@@ -2058,14 +2052,14 @@ SurvivalWorld::attackMob(int index, Item held, bool critical, const glm::vec3& a
     if (index < 0 || index >= static_cast<int>(animals_.size()))
         return r;
     Animal& a = animals_[index];
-    if (a.deathTimer > 0 || a.hurtCooldown > 0)
+    if (a.deathTimer != 0 || a.health <= 0 || a.hurtCooldown > 0)
         return r;
     if(a.type==AnimalType::Villager&&recoveryWorld&&!a.villagerId&&recoveryWorld->hasLoadedChunkAt(int(std::floor(a.position.x)),int(std::floor(a.position.z))))a.villagerId=recoveryWorld->villages.bind(*recoveryWorld,a.home);
     r.hit = true;
     r.critical = critical;
     r.damage = attackDamage(held) * (critical ? 1.5f : 1.f);
-    r.position = a.position + glm::vec3(
-        0, isBillboard(a.type) ? BillboardMobHeight * .5f : .55f, 0);
+    r.position = a.position + glm::vec3(0, isBillboard(a.type) ? BillboardMobHeight * .5f :
+        a.type == AnimalType::Pillager ? HumanoidMobHeight * .5f : .55f, 0);
     a.health -= r.damage;
     a.hurtCooldown = .34f;
     a.hurtFlash = .22f;
@@ -2081,6 +2075,10 @@ SurvivalWorld::attackMob(int index, Item held, bool critical, const glm::vec3& a
         a.angerTimer = 18.0f;
         a.rememberedTarget = attacker;
         a.memoryTimer = 6.0f;
+        if (a.type == AnimalType::Pillager && a.attackWindup > 0 && itemDefinition(held).tool == ToolKind::Axe) {
+            a.attackWindup = 0;
+            a.attackCooldown = std::max(a.attackCooldown, .8f);
+        }
     } else {
         a.fleeTimer = 4.0f;
         a.rememberedTarget = attacker;
@@ -2122,7 +2120,9 @@ RenderCuboid SurvivalWorld::mobOutline(int i) const {
         return {};
     const Animal& a = animals_[i];
     if(a.type==AnimalType::Pig||a.type==AnimalType::Cow)return livestockModelBounds(a.position,a.age<0?.55f:1,a.modelYaw,a.type==AnimalType::Cow);
-    if(a.type==AnimalType::Villager)return {a.position+glm::vec3(0,.8f,0),glm::vec3(.6f,1.6f,.6f),{1,1,1}};
+    if (a.type == AnimalType::Villager || a.type == AnimalType::Pillager)
+        return {a.position + glm::vec3(0, HumanoidMobHeight * .5f, 0),
+                glm::vec3(HumanoidMobHalfWidth * 2, HumanoidMobHeight, HumanoidMobHalfWidth * 2), {1, 1, 1}};
     if (isBillboard(a.type))
         return {a.position + glm::vec3(0, BillboardMobHeight * .5f, 0),
                 glm::vec3(BillboardMobHalfWidth * 2, BillboardMobHeight,
@@ -2132,8 +2132,9 @@ RenderCuboid SurvivalWorld::mobOutline(int i) const {
         a.position + glm::vec3(0, .53f * baby, 0), glm::vec3(1.08f, .95f, .66f) * baby, {1, 1, 1}};
 }
 bool SurvivalWorld::feedAnimal(const glm::vec3& o, const glm::vec3& d, Item food, const World* world) {
-    int i = targetedAnimal(o, d, 5);
-    if (i < 0)
+    const MobTarget target = targetedAnimal(o, d, 5);
+    const int i = target.index;
+    if (!target.valid())
         return false;
     Animal& a = animals_[i];
     const bool ok=(a.type==AnimalType::Cow || a.type==AnimalType::Sheep)?food==Item::Wheat:
@@ -2253,7 +2254,7 @@ void SurvivalWorld::detonate(const glm::vec3& center, World& world, Player& play
         }
     }
     int releasedDrops = 0;
-    damageExplosionTerrain(world, blast, [&](const glm::ivec3& cell, Block block) {
+    damageExplosionTerrain(world, blast, [&](const glm::ivec3& cell, Block) {
         world.takeBlockEntityContents(cell);
     },[&](const glm::ivec3& cell,Block block){
         const glm::vec3 dropPosition = glm::vec3(cell) + glm::vec3(.5f);
@@ -2412,6 +2413,7 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
     a.stepJumpCooldown = std::max(0.0f, a.stepJumpCooldown - dt);
     const glm::vec3 delta = player.position() - a.position;
     const float distance = glm::length(delta);
+    const bool pillager = a.type == AnimalType::Pillager;
     const BillboardMobDefinition* definition = isBillboard(a.type)
         ? &billboardMobDefinitions()[billboardIndex(a.type)] : nullptr;
     const bool silentExploder = definition &&
@@ -2435,15 +2437,16 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
         }
     }
     const bool hostile = !player.isCreative() && !player.isSpectator() &&
-        (a.type == AnimalType::Pillager ||
-         isBillboard(a.type));
+        (pillager || isBillboard(a.type));
     const Item heldFood = inventory.selectedItem();
     const bool preferredFood = !player.isSpectator() &&
         (a.type == AnimalType::Cow || a.type == AnimalType::Sheep
                                    ? heldFood == Item::Wheat
                                : a.type == AnimalType::Pig ? (heldFood==Item::Carrot || heldFood==Item::Potato || heldFood==Item::Beetroot)
                                : a.type==AnimalType::Chicken ? (heldFood==Item::Seeds || heldFood==Item::BeetrootSeeds || heldFood==Item::PumpkinSeeds || heldFood==Item::MelonSeeds) : false);
-    if (a.thinkTimer <= 0.0f) {
+    if (pillager) {
+        updatePillagerTactics(a, dt, w, player);
+    } else if (a.thinkTimer <= 0.0f) {
         const float detectionRange = definition ? definition->detectionRange :
                                      hostile ? 14.0f : 8.0f;
         const bool visible = distance < detectionRange &&
@@ -2520,8 +2523,7 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
         } else if (!hostile && preferredFood && visible) {
             desired = glm::vec2(delta.x, delta.z);
             active = true;
-        } else if ((a.type == AnimalType::Villager ||
-                    a.type == AnimalType::Pillager) &&
+        } else if (a.type == AnimalType::Villager &&
                    glm::distance(glm::vec2(a.position.x, a.position.z),
                                  glm::vec2(a.home.x, a.home.z)) > 12.0f) {
             desired = glm::vec2(a.home.x - a.position.x, a.home.z - a.position.z);
@@ -2603,17 +2605,15 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
             a.lungeCooldown = 2.2f;
         }
     }
-    if (hostile && distance < 1.5f && a.attackCooldown <= 0.0f &&
-        (!definition || (definition->behavior != BillboardBehavior::ExplosiveChase &&
-                         definition->behavior != BillboardBehavior::RangedAttack)) &&
+    if (hostile && definition && distance < 1.5f && a.attackCooldown <= 0.0f &&
+        definition->behavior != BillboardBehavior::ExplosiveChase &&
+        definition->behavior != BillboardBehavior::RangedAttack &&
         canSeePlayer(a, w, player)) {
         const float previousHealth = player.health();
-        player.damagePhysical(isBillboard(a.type)
-                          ? billboardMobDefinitions()[billboardIndex(a.type)].damage : 2.0f, PlayerDamageSource::Melee,a.position+glm::vec3(0,1,0));
-        if (definition && player.health() < previousHealth && distance > .01f)
+        player.damagePhysical(definition->damage, PlayerDamageSource::Melee,a.position+glm::vec3(0,1,0));
+        if (player.health() < previousHealth && distance > .01f)
             player.applyImpulse(glm::normalize(delta + glm::vec3(0, .15f, 0)) * 1.6f);
-        a.attackCooldown = isBillboard(a.type)
-            ? billboardMobDefinitions()[billboardIndex(a.type)].attackCooldown : 1.25f;
+        a.attackCooldown = definition->attackCooldown;
     }
     const float speed = a.fleeTimer > 0.0f ? 2.65f
                         : hostile && a.memoryTimer > 0.0f
@@ -2633,16 +2633,16 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
     const bool climbingWall = definition &&
         definition->behavior == BillboardBehavior::WallClimbLunge && hostile &&
         billboardTerrainLoaded(w, {wallProbe.x, wallProbe.z}) && billboardTouchesSolid(w, wallProbe);
-    const bool navigationBlocked = a.grounded && glm::dot(a.heading, a.heading) > .01f &&
+    const bool navigationBlocked = !pillager && a.grounded && glm::dot(a.heading, a.heading) > .01f &&
         !canNavigateTo(a, w, a.heading) && !climbingWall;
     if (navigationBlocked) {
         next.x = a.position.x;
         next.z = a.position.z;
         a.thinkTimer = 0.0f;
     }
-    if(!billboard){const auto obstruction=w.getBlock(int(std::floor(next.x)),int(std::floor(a.position.y)),int(std::floor(next.z)));const auto building=buildingDefinition(obstruction);if(building && (building->shape==BuildingShape::Fence || building->shape==BuildingShape::Wall || (building->shape==BuildingShape::FenceGate && !(blockProperties(obstruction)&8)))){next.x=a.position.x;next.z=a.position.z;}}
+    if(!pillager&&!billboard){const auto obstruction=w.getBlock(int(std::floor(next.x)),int(std::floor(a.position.y)),int(std::floor(next.z)));const auto building=buildingDefinition(obstruction);if(building && (building->shape==BuildingShape::Fence || building->shape==BuildingShape::Wall || (building->shape==BuildingShape::FenceGate && !(blockProperties(obstruction)&8)))){next.x=a.position.x;next.z=a.position.z;}}
     int ax = static_cast<int>(std::floor(next.x)), az = static_cast<int>(std::floor(next.z));
-    if (!billboard && w.isSolidAt(ax, fy, az) &&
+    if (!pillager && !billboard && w.isSolidAt(ax, fy, az) &&
         !isDoorOpen(w.getBlock(ax, fy, az))) {
         if ((!w.isSolidAt(ax, fy + 1, az) ||
              isDoorOpen(w.getBlock(ax, fy + 1, az))) &&
@@ -2675,7 +2675,8 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
             a.stepJumpCooldown = .7f;
         }
     }
-    if(a.type==AnimalType::Villager)moveVillager(a,w,navigationBlocked?glm::vec3(0):move,dt,next);
+    if(pillager)movePillager(a,w,move,dt,next);
+    else if(a.type==AnimalType::Villager)moveVillager(a,w,navigationBlocked?glm::vec3(0):move,dt,next);
     else if(a.type==AnimalType::Pig||a.type==AnimalType::Cow)next=moveLivestock(w,a.position,navigationBlocked?glm::vec3(0):move,dt,a.type==AnimalType::Cow,a.velocity,a.grounded);
     else if (billboard) {
         next = a.position;
@@ -2720,14 +2721,15 @@ void SurvivalWorld::updateAnimal(Animal& a, float dt, World& w, Player& player,
         glm::vec2 facing=a.heading;
         if(a.villageTalking)facing={player.position().x-next.x,player.position().z-next.z};
         else if(a.memoryTimer>0&&glm::dot(facing,facing)<.01f)facing={a.rememberedTarget.x-next.x,a.rememberedTarget.z-next.z};
-        if(glm::dot(facing,facing)>.01f){float target=std::atan2(facing.x,facing.y);float delta=std::remainder(target-a.modelYaw,6.2831853f);a.modelYaw+=delta*(1-std::exp(-dt*10));}
+        if(glm::dot(facing,facing)>.01f){float target=std::atan2(facing.x,facing.y);const float yawDelta=std::remainder(target-a.modelYaw,6.2831853f);a.modelYaw+=yawDelta*(1-std::exp(-dt*10));}
         if(auto n=w.villages.npc(a.villagerId)){a.villageJob=unsigned(n->job);a.villageRoutine=n->routine;auto town=w.villages.village(n->village);auto work=town&&(town->projects&2)&&n->job==VillageJob::Merchant?glm::vec3(town->projectOrigin[1])+glm::vec3(.5f,1.01f,2.5f):glm::vec3(n->work)+glm::vec3(.5f,.01f,.5f);a.villageWorking=n->routine==0&&!a.villageTalking&&moved<.002f&&glm::distance(next,work)<1.5f;}
     }
     a.position = next;
-    const float halfWidth = a.type==AnimalType::Villager?.3f:billboard ? BillboardMobHalfWidth : .38f;
+    const bool humanoid = pillager || a.type == AnimalType::Villager;
+    const float halfWidth = humanoid ? HumanoidMobHalfWidth : billboard ? BillboardMobHalfWidth : .38f;
     const glm::vec3 mobMinimum = a.position + glm::vec3(-halfWidth, 0.0f, -halfWidth);
     const glm::vec3 mobMaximum = a.position +
-        glm::vec3(halfWidth, a.type==AnimalType::Villager?1.6f:billboard ? BillboardMobHeight : 1.15f, halfWidth);
+        glm::vec3(halfWidth, humanoid ? HumanoidMobHeight : billboard ? BillboardMobHeight : 1.15f, halfWidth);
     const int burnDamage=a.burning.update(dt,w.aabbTouchesBlock(mobMinimum,mobMaximum,Block::Lava),
                                          w.aabbTouchesBlock(mobMinimum,mobMaximum,Block::Water));
     if (burnDamage>0 || (a.hurtCooldown <= 0.0f && w.aabbTouchesBlock(mobMinimum, mobMaximum, Block::Cactus))) {
@@ -2762,6 +2764,7 @@ void SurvivalWorld::update(float dt, World& w, Player& p, Inventory& i, float da
             spawnNearbyAnimals(w, p.position(), day);
     }
     villageNavigationBudget_=2;villageNodesLastTick_=villageQueriesLastTick_=0;
+    pillagerNavigationBudget_ = 2;
     navigationQueriesLastTick_ = 0;
     const auto aiStart = std::chrono::steady_clock::now();
     const glm::vec3 playerPosition = p.position();
@@ -2776,7 +2779,15 @@ void SurvivalWorld::update(float dt, World& w, Player& p, Inventory& i, float da
         return distanceSquared < 80.0f * 80.0f ? 0.10f : 0.20f;
     };
     for (auto& a : animals_) {
-        if (!w.simulationActiveAt(a.position.x, a.position.z))
+        const bool active = w.simulationActiveAt(a.position.x, a.position.z);
+        const bool pillager = a.type == AnimalType::Pillager;
+        if (pillager && (!active || !w.hasLoadedChunkAt(int(std::floor(a.position.x)), int(std::floor(a.position.z))))) {
+            a.attackWindup = a.detourTimer = a.memoryTimer = a.simulationAccumulator = 0;
+            a.heading = {};
+            a.thinkTimer = 0;
+            continue;
+        }
+        if (!active)
             continue;
         if(a.type==AnimalType::Villager&&!w.hasLoadedChunkAt(int(std::floor(a.position.x)),int(std::floor(a.position.z))))continue;
         if(a.type==AnimalType::Villager&&a.health>0&&a.deathTimer<=0&&!a.villagerId)a.villagerId=w.villages.bind(w,a.home);
@@ -2908,6 +2919,10 @@ void SurvivalWorld::renderCuboids(std::vector<RenderCuboid>& out,const glm::vec3
             appendVillagerModel(out,a.position,baby*death,a.modelYaw,a.gait,a.modelMotion,a.modelClock,a.villageJob,a.villageRoutine,a.villageTalking,a.villageWorking,a.hurtFlash);
             continue;
         }
+        if (a.type == AnimalType::Pillager) {
+            appendPillagerModel(out, a, death);
+            continue;
+        }
         if(a.type==AnimalType::Pig||a.type==AnimalType::Cow){
             appendLivestockModel(out,a.position,baby*death,a.modelYaw,a.gait,a.modelMotion,a.modelClock,a.type==AnimalType::Cow,a.grounded,a.hurtFlash);
             continue;
@@ -2939,7 +2954,6 @@ void SurvivalWorld::renderCuboids(std::vector<RenderCuboid>& out,const glm::vec3
                        ? glm::vec3(.95f, .55f, .6f)
                        : (a.type == AnimalType::Sheep ? glm::vec3(.9f)
                        : a.type == AnimalType::Villager ? glm::vec3(.60f, .44f, .28f)
-                       : a.type == AnimalType::Pillager ? glm::vec3(.37f, .42f, .48f)
                        : glm::vec3(.38f)));
         if (a.hurtFlash > 0)
             c = glm::mix(c, glm::vec3(1, .04f, .03f), .8f);
@@ -3221,6 +3235,10 @@ bool SurvivalWorld::runCombatSelfTest(World& sourceWorld, Player& p, Inventory& 
     experienceOrbs_.clear();
     bool ok = true;
     std::string firstFailure;
+    const auto checkCombat = [&](bool passed, const char* scenario) {
+        if (!passed && firstFailure.empty()) firstFailure = scenario;
+        ok &= passed;
+    };
     float hitDistance = 0.0f;
     const glm::vec3 boxMin(-BillboardMobHalfWidth, 0.0f, -BillboardMobHalfWidth);
     const glm::vec3 boxMax(BillboardMobHalfWidth, BillboardMobHeight, BillboardMobHalfWidth);
@@ -3279,6 +3297,11 @@ bool SurvivalWorld::runCombatSelfTest(World& sourceWorld, Player& p, Inventory& 
     blocked.position = origin + dir * 3.f - glm::vec3(0, .55f, 0);
     animals_.push_back(blocked);
     ok &= !raycastMob(origin, dir, 5, w, 1.5f).valid();
+    const auto exposed = raycastMobBeforeBlock(origin, dir, 5.f, 6.f);
+    checkCombat(exposed.valid() &&
+                !raycastMobBeforeBlock(origin, dir, 5.f, exposed.distance).valid() &&
+                raycastMobBeforeBlock(origin, dir, 5.f, exposed.distance + .01f).valid(),
+                "shared block ray rejects exact occlusion ties");
     if (!ok && firstFailure.empty()) firstFailure = "ray occlusion";
     animals_.clear();
     Animal hunter;
@@ -3304,22 +3327,100 @@ bool SurvivalWorld::runCombatSelfTest(World& sourceWorld, Player& p, Inventory& 
     ok &= testPlayer.health() == spectatorHealth;
     if (!ok && firstFailure.empty()) firstFailure = "hostile melee";
     animals_.clear();
-    Player pillagerVictim(w.findSafeSpawnNear(0, 0));
+    const glm::vec3 sparringPosition(.5f, 220.01f, .5f);
+    w.fillBlocks({-5,219,-6},{10,219,6},Block::Stone);
+    w.fillBlocks({-5,220,-6},{10,223,6},Block::Air);
+    Player pillagerVictim(sparringPosition);
     Animal pillager;
     pillager.type = AnimalType::Pillager;
-    pillager.position = pillagerVictim.position() + glm::vec3(1.0f, 0.0f, 0.0f);
+    pillager.position = sparringPosition + glm::vec3(0, 0, -1.25f);
     pillager.home = pillager.position;
     pillager.health = 14.0f;
+    pillager.grounded = true;
     animals_.push_back(pillager);
-    const float pillagerVictimHealth = pillagerVictim.health();
-    updateAnimal(animals_.front(), .02f, w, pillagerVictim, combatInventory, 1.0f);
-    ok &= pillagerVictim.health() < pillagerVictimHealth;
-    pillagerVictim.setCreativeMode(true);
-    const float creativeHealth = pillagerVictim.health();
-    animals_.front().attackCooldown = 0.0f;
-    updateAnimal(animals_.front(), .02f, w, pillagerVictim, combatInventory, 1.0f);
-    ok &= pillagerVictim.health() == creativeHealth;
-    if (!ok && firstFailure.empty()) firstFailure = "pillager or creative";
+    const auto pillagerTick = [&](Player& target, int frames) {
+        for (int frame = 0; frame < frames; ++frame)
+            updateAnimal(animals_.front(), .025f, w, target, combatInventory, 1.0f);
+    };
+    pillagerTick(pillagerVictim, 8);
+    checkCombat(pillagerVictim.health() == 20.0f, "pillager windup gives reaction time");
+    pillagerTick(pillagerVictim, 12);
+    checkCombat(pillagerVictim.health() < 20.0f, "pillager strikes after windup");
+    const float afterPillagerStrike = pillagerVictim.health();
+    pillagerTick(pillagerVictim, 20);
+    checkCombat(pillagerVictim.health() == afterPillagerStrike, "pillager has attack recovery");
+
+    animals_.front() = pillager;
+    Player dodgingVictim(sparringPosition);
+    pillagerTick(dodgingVictim, 8);
+    dodgingVictim.teleport(sparringPosition + glm::vec3(0, 0, 2));
+    pillagerTick(dodgingVictim, 12);
+    checkCombat(dodgingVictim.health() == 20.0f, "moving out of a pillager's reach avoids its strike");
+
+    animals_.front() = pillager;
+    Player coveredVictim(sparringPosition);
+    pillagerTick(coveredVictim, 8);
+    w.setBlock(0, 221, -1, Block::Glass);
+    pillagerTick(coveredVictim, 12);
+    checkCombat(coveredVictim.health() == 20.0f, "glass cover stops an already telegraphed strike");
+    w.setBlock(0, 221, -1, Block::Air);
+
+    animals_.front() = pillager;
+    Player shieldingVictim(sparringPosition);
+    Inventory pillagerShield;
+    pillagerShield.add(Item::Shield, 1, 100);
+    pillagerShield.equipFromSlot(0);
+    shieldingVictim.setEquipment(&pillagerShield);
+    shieldingVictim.setBlocking(true);
+    pillagerTick(shieldingVictim, 20);
+    checkCombat(shieldingVictim.health() == 20.0f && pillagerShield.equipment(4).durability < 100,
+                "a frontal shield blocks a pillager strike");
+
+    animals_.front() = pillager;
+    Player interruptingVictim(sparringPosition);
+    pillagerTick(interruptingVictim, 8);
+    const auto heavyHit = attackMob(0, Item::WoodAxe, false, interruptingVictim.position());
+    // Keep the wall behind the raider from influencing this timing check.
+    animals_.front().velocity = {};
+    pillagerTick(interruptingVictim, 12);
+    checkCombat(heavyHit.hit && interruptingVictim.health() == 20.0f,
+                "an axe interrupts a pillager windup");
+
+    animals_.front() = pillager;
+    Player creativePillagerVictim(sparringPosition);
+    creativePillagerVictim.setCreativeMode(true);
+    pillagerTick(creativePillagerVictim, 24);
+    checkCombat(creativePillagerVictim.health() == 20.0f, "Creative remains immune to pillagers");
+
+    animals_.front() = pillager;
+    const glm::vec3 rayOrigin = pillager.position + glm::vec3(0, 1.45f, 2);
+    const MobTarget standingTarget = raycastMob(rayOrigin, {0, 0, -1}, 2, w, 2);
+    checkCombat(standingTarget.valid() && std::abs(standingTarget.distance - 1.7f) < .001f,
+                "the upper pillager body is targetable at its surface");
+
+    Animal sheep;
+    sheep.type = AnimalType::Sheep;
+    sheep.age = -10;
+    sheep.position = sparringPosition + glm::vec3(0, 0, -2);
+    animals_.front() = sheep;
+    const MobTarget sheepEdge = raycastMob(sparringPosition + glm::vec3(0, .55f, 0),
+                                          {0, 0, -1}, 1.7f, w, 1.7f);
+    checkCombat(sheepEdge.valid() && std::abs(sheepEdge.distance - 1.62f) < .001f,
+                "melee reach uses the front of a young animal's actual hit volume");
+
+    // A two-block wall requires a side route and a temporarily longer path.
+    w.fillBlocks({4,220,-2},{4,221,2},Block::Stone);
+    animals_.front() = pillager;
+    auto& routingPillager = animals_.front();
+    routingPillager.position = routingPillager.home = {2.5f, 220.01f, .5f};
+    Player routeTarget({7.5f, 220.01f, .5f});
+    routingPillager.rememberedTarget = routeTarget.position();
+    routingPillager.memoryTimer = 6.0f;
+    for (int tick = 0; tick < 190; ++tick)
+        update(.025f, w, routeTarget, combatInventory, 1.0f);
+    checkCombat(routingPillager.position.x > 5.3f && std::abs(routingPillager.position.y - 220.f) < .1f,
+                "pillager follows a side route around a wall");
+    w.fillBlocks({4,220,-2},{4,221,2},Block::Air);
 
     // Exercise each role against a clear high-altitude test lane. The terrain
     // checks below remain local to this temporary smoke-test world.
@@ -3428,7 +3529,7 @@ bool SurvivalWorld::runCombatSelfTest(World& sourceWorld, Player& p, Inventory& 
     {
         arrows_.clear();Inventory gear;gear.add(Item::Shield,1,100);gear.equipFromSlot(0);
         Player defender(lane);defender.setEquipment(&gear);defender.setBlocking(true);
-        for(int i=0;i<10;++i) arrows_.push_back({lane+glm::vec3(0,1.1f,-2),glm::vec3(0,0,17)});
+        for(int shot=0;shot<10;++shot) arrows_.push_back({lane+glm::vec3(0,1.1f,-2),glm::vec3(0,0,17)});
         updateArrows(.15f,w,defender);
         ok &= arrows_.empty() && defender.health()==20 && gear.equipment(4).durability==70 && glm::length(defender.velocity())==0;
         Player rear(lane);rear.setEquipment(&gear);rear.setBlocking(true);queueSureHit(1);updateArrows(.15f,w,rear);
@@ -3857,11 +3958,11 @@ bool SurvivalWorld::runCombatSelfTest(World& sourceWorld, Player& p, Inventory& 
     std::filesystem::remove(legacyPath);
     {
         Inventory gui;gui.add(Item::Stone,3);SurvivalWorld droppedWorld(seed_);
-        Player pickupPlayer(w.findSafeSpawnNear(0,0));pickupPlayer.setCreativeMode(true);
+        Player guiPlayer(w.findSafeSpawnNear(0,0));guiPlayer.setCreativeMode(true);
         const auto stack=gui.takeGuiDrop({UiSlotKind::PlayerInventorySlot,0},false);
-        droppedWorld.spawnDrop(pickupPlayer.position()+glm::vec3(0,.8f,0),stack.item,stack.count,stack.durability);
+        droppedWorld.spawnDrop(guiPlayer.position()+glm::vec3(0,.8f,0),stack.item,stack.count,stack.durability);
         ok &= gui.selectedStack().count==2 && droppedWorld.drops_.size()==1 && droppedWorld.drops_[0].stack.count==1;
-        droppedWorld.update(.1f,w,pickupPlayer,gui,1.f);
+        droppedWorld.update(.1f,w,guiPlayer,gui,1.f);
         ok &= gui.count(Item::Stone)==3 && gui.selectedStack().count==3 && droppedWorld.drops_.empty();
         if(Persistence::enabled()) {
             const std::string path="gui-drop-inventory.vxi";Inventory reload;
@@ -3871,9 +3972,9 @@ bool SurvivalWorld::runCombatSelfTest(World& sourceWorld, Player& p, Inventory& 
         if(!ok && firstFailure.empty()) firstFailure="GUI drop/pickup/slot/save consistency";
         gui.clear();gui.add(Item::Shield,1,81);gui.equipFromSlot(0);
         const auto shield=gui.takeGuiDrop({UiSlotKind::EquipmentSlot,4},true);
-        droppedWorld.spawnDrop(pickupPlayer.position()+glm::vec3(0,.8f,0),shield.item,shield.count,shield.durability);
+        droppedWorld.spawnDrop(guiPlayer.position()+glm::vec3(0,.8f,0),shield.item,shield.count,shield.durability);
         ok &= gui.equipment(4).empty() && droppedWorld.drops_.size()==1 && droppedWorld.drops_[0].stack.durability==81;
-        droppedWorld.update(.1f,w,pickupPlayer,gui,1.f);
+        droppedWorld.update(.1f,w,guiPlayer,gui,1.f);
         ok &= gui.selectedStack().item==Item::Shield && gui.selectedStack().durability==81 && droppedWorld.drops_.empty();
         if(!ok && firstFailure.empty()) firstFailure="Equipment drop/pickup durability";
     }
@@ -3986,9 +4087,25 @@ bool Inventory::replaceHeld(bool offhand,const ItemStack& expected,const ItemSta
 void SurvivalWorld::vehicleObstacles(std::vector<RenderCuboid>& out,const glm::vec3& origin,float radius) const {
     out.clear();
     for(const auto& a:animals_)if(a.deathTimer<=0 && glm::distance(a.position,origin)<radius){
-        const bool billboard=isBillboard(a.type);const float half=a.type==AnimalType::Villager?.3f:billboard?BillboardMobHalfWidth:.38f,height=a.type==AnimalType::Villager?1.6f:billboard?BillboardMobHeight:1.15f;
+        const bool humanoid = a.type == AnimalType::Villager || a.type == AnimalType::Pillager;
+        const bool billboard = isBillboard(a.type);
+        const float half = humanoid ? HumanoidMobHalfWidth : billboard ? BillboardMobHalfWidth : .38f;
+        const float height = humanoid ? HumanoidMobHeight : billboard ? BillboardMobHeight : 1.15f;
         out.push_back({a.position+glm::vec3(0,height*.5f,0),{half*2,height,half*2},{1,1,1},{}});
     }
 }
 
-bool SurvivalWorld::anyMobIntersects(const glm::vec3& mn,const glm::vec3& mx) const {for(const auto& a:animals_){if(a.deathTimer>0)continue;float width=a.type==AnimalType::Villager?.3f:isBillboard(a.type)?BillboardMobHalfWidth:.38f;auto low=a.position-glm::vec3(width,0,width),high=a.position+glm::vec3(width,a.type==AnimalType::Villager?1.6f:isBillboard(a.type)?BillboardMobHeight:1.15f,width);if(low.x<mx.x&&high.x>mn.x&&low.y<mx.y&&high.y>mn.y&&low.z<mx.z&&high.z>mn.z)return true;}return false;}
+bool SurvivalWorld::anyMobIntersects(const glm::vec3& minimum, const glm::vec3& maximum) const {
+    for (const auto& a : animals_) {
+        if (a.deathTimer > 0) continue;
+        const bool humanoid = a.type == AnimalType::Villager || a.type == AnimalType::Pillager;
+        const bool billboard = isBillboard(a.type);
+        const float half = humanoid ? HumanoidMobHalfWidth : billboard ? BillboardMobHalfWidth : .38f;
+        const float height = humanoid ? HumanoidMobHeight : billboard ? BillboardMobHeight : 1.15f;
+        const glm::vec3 low = a.position - glm::vec3(half, 0, half);
+        const glm::vec3 high = a.position + glm::vec3(half, height, half);
+        if (low.x < maximum.x && high.x > minimum.x && low.y < maximum.y &&
+            high.y > minimum.y && low.z < maximum.z && high.z > minimum.z) return true;
+    }
+    return false;
+}

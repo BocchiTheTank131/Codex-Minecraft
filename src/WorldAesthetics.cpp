@@ -83,17 +83,26 @@ World::TerrainSample World::sampleTerrainAestheticsUncached(int x,int z,bool eva
     height=glm::mix(height,88.f+s.continentalness*45.f+rolling*12.f,plateau*.32f);
     // Keep the inherited coast/island/marsh and drainage datum. Valley banks
     // meet the river gradually, rather than cutting a vertical summit trench.
-    if(s.continentalness<.025f||s.mushroomIsland>.1f||s.biome==Biome::Swamp)
+    if (generationVersion_ >= 25 && s.mushroomIsland <= .1f && s.biome != Biome::Swamp) {
+        const float shelfHeight = 66.f + s.continentalness * 110.f;
+        const float blendEnd = glm::mix(.090f, .145f, s.erosion);
+        const float coastalBlend = smooth(.015f, blendEnd, s.continentalness);
+        const float inlandFloor = std::max(height, 66.f + smooth(.025f, .10f, s.continentalness) * 3.f);
+        height = glm::mix(shelfHeight, inlandFloor, coastalBlend);
+    } else if(s.continentalness<.025f||s.mushroomIsland>.1f||s.biome==Biome::Swamp)
         height=s.unclampedHeight+16.f;
     else height=std::max(height,66.f+smooth(.025f,.10f,s.continentalness)*3.f);
     const float valley=smooth(.0f,.55f,s.river);
     height=glm::mix(height,std::min(height,62.f),valley);
     const bool riverOverland=height>=64.f;
     if(generationVersion_>=18 && drainage && s.continentalness>-.08f && s.mushroomIsland<.1f) {
-        const auto riverSample=generationVersion_>=22?RiverNetworkV22::sample:RiverNetwork::sample;
-        const auto river=riverSample(x,z,seed_,[&](int rx,int rz) {
+        const auto ground = [&](int rx,int rz) {
             return RiverNetwork::Ground{drainageContinent(rx,rz)};
-        },height);
+        };
+        const auto river = generationVersion_ >= 22
+            ? RiverNetworkV22::sample(x, z, seed_, ground, height, generationVersion_ >= 25
+                ? RiverNetworkV22::CoastModel::V25 : RiverNetworkV22::CoastModel::Original)
+            : RiverNetwork::sample(x, z, seed_, ground, height);
         s.river=river.channel;
         s.riverWaterY=int(std::floor(river.waterLevel));
         const float bank=std::min(height,river.waterLevel+2.f);
@@ -118,7 +127,8 @@ World::TerrainSample World::sampleTerrainAestheticsUncached(int x,int z,bool eva
             std::abs(sampleTerrainAesthetics(x,z-64,false,drainage).height-s.height),
             std::abs(sampleTerrainAesthetics(x,z+64,false,drainage).height-s.height)});
         if(altitudeTemperature(s.temperature,float(s.height-16))>=.17f) {
-            if(coastSlope>=6) s.biome=Biome::StonyShore;
+            const int stonySlope = generationVersion_ >= 25 ? 11 : 6;
+            if(coastSlope>=stonySlope) s.biome=Biome::StonyShore;
             else if(s.biome==Biome::StonyShore) s.biome=Biome::Beach;
         }
     }

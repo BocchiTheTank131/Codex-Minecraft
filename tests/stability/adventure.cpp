@@ -263,7 +263,116 @@ class AdventureTest {
             glBindFramebuffer(GL_FRAMEBUFFER,0);glDeleteTextures(1,&texture);glDeleteFramebuffers(1,&fb);
         }
     }
+    static void pillagerVisual(Game& g, const std::filesystem::path& out) {
+        g.settings_.renderDistance = 8;
+        g.settings_.simulationDistance = 4;
+        g.settings_.musicVolume = 0;
+        g.settings_.vsync = false;
+        if (Persistence::enabled()) {
+            g.playSavedWorld(WorldLibrary::create("Pillager visual fixture", 20260917, GameMode::Survival, false));
+        } else {
+            g.seed_ = 20260917;
+            g.createWorldAndSystems();
+            g.ui_.resumeGame();
+        }
+        check(g.world_ && g.player_, "pillager_visual_world");
+        auto& world = *g.world_;
+        auto& player = *g.player_;
+        auto& mobs = *g.survival_;
+        const glm::vec3 feet(8.5f, 238.01f, 8.5f);
+        world.prepareSpawnTerrain(feet);
+        world.fillBlocks({4,237,3}, {12,237,12}, Block::StoneBricks);
+        world.fillBlocks({4,238,3}, {12,241,12}, Block::Air);
+        world.fillBlocks({5,238,4}, {11,240,4}, Block::MossyStoneBricks);
+        player.teleport(feet + glm::vec3(0, 0, 1.60f));
+        player.yaw_ = -90.f;
+        player.pitch_ = -26.f;
+        g.timing_.worldTime = 6000.0;
+        g.inventory_->clear();
+        mobs.animals_.clear();
+        check(mobs.summonMob("pillager", feet), "pillager_visual_spawn");
+        auto& raider = mobs.animals_.front();
+        raider.grounded = true;
+        raider.attackFacing = {0, 1};
+        for (int frame = 0; frame < 100; ++frame) {
+            glfwPollEvents();
+            world.updateStreaming(player.cameraPosition(), 8);
+            g.renderFrame(0);
+        }
+
+        auto capture = [&](const std::string& name) {
+            const auto folder = out / name;
+            std::filesystem::create_directories(folder);
+            g.screenshotRequested_ = true;
+            g.renderFrame(0);
+            check(glGetError() == GL_NO_ERROR, "pillager_visual_gl_" + name);
+            std::filesystem::path newest;
+            for (const auto& entry : std::filesystem::directory_iterator("screenshots")) {
+                if (newest.empty() || entry.last_write_time() > std::filesystem::last_write_time(newest))
+                    newest = entry.path();
+            }
+            const auto file = folder / "capture.bmp";
+            check(!newest.empty() && std::filesystem::copy_file(newest, file, std::filesystem::copy_options::overwrite_existing),
+                  "pillager_visual_capture_" + name);
+            std::ifstream stream(file, std::ios::binary);
+            return std::vector<char>(std::istreambuf_iterator<char>(stream), {});
+        };
+        const auto ready = capture("ready");
+        for (int frame = 0; frame < 11; ++frame) mobs.update(.025f, world, player, *g.inventory_, 1.f);
+        check(raider.attackWindup > 0 && player.health() == 20.f, "pillager_visual_windup_state");
+        const auto windup = capture("windup");
+        for (int frame = 0; frame < 6; ++frame) mobs.update(.025f, world, player, *g.inventory_, 1.f);
+        check(raider.attackWindup == 0 && raider.attackCooldown > 0 && player.health() < 20.f,
+              "pillager_visual_recovery_state");
+        const auto recovery = capture("recovery");
+        check(ready.size() > 54 && ready.size() == windup.size() && ready.size() == recovery.size() &&
+              ready != windup && windup != recovery && ready != recovery, "pillager_visual_changed_pixels");
+
+        // Profile simulation separately from capture and presentation. These
+        // deliberately dense groups share a blocked last-known player position.
+        world.fillBlocks({0,237,0}, {15,237,15}, Block::StoneBricks);
+        world.fillBlocks({0,238,0}, {15,241,15}, Block::Air);
+        world.fillBlocks({4,238,7}, {12,239,7}, Block::StoneBricks);
+        std::ofstream timings(out / "pillager-ai.csv");
+        timings << "pillagers,frames,mean_update_ms,median_update_ms,p95_update_ms,p99_update_ms,max_route_searches,total_route_searches\n";
+        using Clock = std::chrono::steady_clock;
+        for (int population : {8, 32, 128}) {
+            player.teleport({8.5f, 238.01f, 10.1f});
+            player.heal(20.f);
+            player.damageInvulnerability_ = 10.f;
+            mobs.animals_.clear();
+            mobs.spawnAccumulator_ = -100000.f;
+            for (int index = 0; index < population; ++index) {
+                const glm::vec3 position(5.20f + (index % 9) * .65f, 238.01f, 5.9f - (index / 9) * .26f);
+                check(mobs.summonMob("pillager", position), "pillager_population_spawn");
+                auto& actor = mobs.animals_.back();
+                actor.grounded = true;
+                actor.thinkTimer = 0;
+                actor.memoryTimer = 4.5f;
+                actor.rememberedTarget = player.position();
+            }
+            std::array<double, 180> work;
+            double total = 0;
+            int maxRoutes = 0, totalRoutes = 0;
+            for (double& milliseconds : work) {
+                const auto start = Clock::now();
+                mobs.update(1.f / 60.f, world, player, *g.inventory_, 1.f);
+                milliseconds = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                total += milliseconds;
+                maxRoutes = std::max(maxRoutes, mobs.navigationQueriesLastTick_);
+                totalRoutes += mobs.navigationQueriesLastTick_;
+            }
+            check(maxRoutes <= 2 && totalRoutes > 0, "pillager_population_route_budget");
+            check(mobs.animals_.size() == static_cast<std::size_t>(population), "pillager_population_remains_fixed");
+            std::sort(work.begin(), work.end());
+            timings << population << ',' << work.size() << ',' << total / work.size() << ',' << work[89] << ','
+                    << work[170] << ',' << work[177] << ',' << maxRoutes << ',' << totalRoutes << '\n';
+        }
+        check(bool(timings), "pillager_population_timing_report");
+    }
     static void route(Game& g,const std::filesystem::path& out,int fps,int rd){
+        // This route visits fixed reference chambers in a V24 world.
+        g.fixtureGenerator_=24;
         g.settings_.renderDistance=rd;g.settings_.simulationDistance=8;g.settings_.vsync=false;g.settings_.musicVolume=0;g.settings_.frameLimit=0;
         const auto saved=WorldLibrary::create("Native relic route "+std::to_string(fps),20260917,GameMode::Survival,false);g.playSavedWorld(saved);check(g.world_&&g.world_->generationVersion()==24,"route_new_V24_world");
         auto& w=*g.world_;auto& inv=*g.inventory_;g.showDebug_=false;g.fullbright_=false;glfwShowWindow(g.window_);glfwFocusWindow(g.window_);glfwSwapInterval(0);
@@ -369,7 +478,7 @@ public:
     static int run(int argc,char** argv){
         const auto out=std::filesystem::absolute(argc>2?argv[2]:"adventure-evidence");std::filesystem::create_directories(out);
         Game g;char app[]="AdventureHarness";char* args[]={app};check(g.initialize(1,args),"native_initialize");glfwHideWindow(g.window_);
-        if(std::string(argv[1])=="--adventure-review")review();else if(std::string(argv[1])=="--adventure-generation")generation(out);else if(std::string(argv[1])=="--adventure-ui"){if(argc<6)throw std::runtime_error("UI fixture needs an isolated native world copy");ui(g,out,argv[5]);}else if(std::string(argv[1])=="--adventure-route")route(g,out,argc>3?std::stoi(argv[3]):30,argc>4?std::stoi(argv[4]):8);else {conservation(out);chambers(g,out);}g.saveOnExit_=false;g.shutdown();
+        if(std::string(argv[1])=="--adventure-review")review();else if(std::string(argv[1])=="--adventure-generation")generation(out);else if(std::string(argv[1])=="--adventure-ui"){if(argc<6)throw std::runtime_error("UI fixture needs an isolated native world copy");ui(g,out,argv[5]);}else if(std::string(argv[1])=="--adventure-route")route(g,out,argc>3?std::stoi(argv[3]):30,argc>4?std::stoi(argv[4]):8);else if(std::string(argv[1])=="--adventure-pillager-visual")pillagerVisual(g,out);else {conservation(out);chambers(g,out);}g.saveOnExit_=false;g.shutdown();
         std::ofstream(out/"results.json")<<"{\"assertions\":"<<checks<<",\"passed\":true}\n";
         std::cout<<"Adventure checks passed: "<<checks<<std::endl;return 0;
     }

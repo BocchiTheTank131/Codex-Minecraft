@@ -1,3 +1,4 @@
+#include "Renderer.h"
 #include "TerrainOcclusion.h"
 #include <glm/gtc/type_ptr.hpp>
 #include <chrono>
@@ -9,10 +10,7 @@ bool same(const glm::mat4& a,const glm::mat4& b) {return std::memcmp(glm::value_
 bool same(const MeshBounds& a,const MeshBounds& b) {return a.valid && b.valid && a.minimum==b.minimum && a.maximum==b.maximum;}
 int region(int chunk) {int q=chunk/4;return q-(chunk%4<0);}
 std::int64_t key(const Chunk& chunk) {return std::int64_t((std::uint64_t(std::uint32_t(region(chunk.x)))<<32)|std::uint32_t(region(chunk.z)));}
-GLuint shader(GLenum type,const char* code) {
-    GLuint id=glCreateShader(type);glShaderSource(id,1,&code,nullptr);glCompileShader(id);
-    GLint ok;glGetShaderiv(id,GL_COMPILE_STATUS,&ok);if(!ok){glDeleteShader(id);throw std::runtime_error("Occlusion shader unavailable");}return id;
-}
+
 bool safeBox(const MeshBounds& box,const glm::mat4& view,const glm::mat4& projection,const glm::vec3& camera) {
     if(glm::all(glm::greaterThanEqual(camera,box.minimum)) && glm::all(glm::lessThanEqual(camera,box.maximum)))return false;
     // Near-plane intersections can expose geometry without a rasterized box face.
@@ -27,10 +25,10 @@ bool safeBox(const MeshBounds& box,const glm::mat4& view,const glm::mat4& projec
 TerrainOcclusion::TerrainOcclusion() {
     if(!glBeginQuery || !glGetQueryObjectuiv)return;
     try {
-        const auto vs=shader(GL_VERTEX_SHADER,"#version 330 core\nlayout(location=0)in vec3 p;uniform mat4 v,m;uniform vec3 lo,hi;void main(){gl_Position=m*(v*vec4(mix(lo,hi,p),1));}");
-        const auto fs=shader(GL_FRAGMENT_SHADER,"#version 330 core\nout vec4 c;void main(){c=vec4(1);}");
-        program_=glCreateProgram();glAttachShader(program_,vs);glAttachShader(program_,fs);glLinkProgram(program_);glDeleteShader(vs);glDeleteShader(fs);
-        GLint ok;glGetProgramiv(program_,GL_LINK_STATUS,&ok);if(!ok)return;
+        lookup_.reserve(slots_.size());
+        program_=Renderer::makeProgram(
+            "#version 330 core\nlayout(location=0)in vec3 p;uniform mat4 v,m;uniform vec3 lo,hi;void main(){gl_Position=m*(v*vec4(mix(lo,hi,p),1));}",
+            "#version 330 core\nout vec4 c;void main(){c=vec4(1);}");
         view_=glGetUniformLocation(program_,"v");projection_=glGetUniformLocation(program_,"m");
         minimum_=glGetUniformLocation(program_,"lo");maximum_=glGetUniformLocation(program_,"hi");
         std::array<glm::vec3,36> points{};
@@ -44,7 +42,7 @@ TerrainOcclusion::TerrainOcclusion() {
         GLint bits=0;glGetQueryiv(GL_TIMESTAMP,GL_QUERY_COUNTER_BITS,&bits);
         gpuTimers_=bits>0 && glGetQueryObjectui64v && glQueryCounter;
         if(gpuTimers_)for(auto& timer:timers_){glGenQueries(1,&timer.start);glGenQueries(1,&timer.query);}
-        lookup_.reserve(slots_.size());stats_.supported=true;
+        stats_.supported=true;
     } catch(...) {stats_.supported=false;}
 }
 TerrainOcclusion::~TerrainOcclusion() {

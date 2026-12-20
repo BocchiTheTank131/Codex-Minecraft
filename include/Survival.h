@@ -341,6 +341,8 @@ struct RenderBillboard {
 };
 inline constexpr float BillboardMobHeight = 1.75f;
 inline constexpr float BillboardMobHalfWidth = 0.355f;
+inline constexpr float HumanoidMobHeight = 1.60f;
+inline constexpr float HumanoidMobHalfWidth = .30f;
 struct MobTarget {
     int index = -1;
     float distance = 0;
@@ -404,6 +406,9 @@ public:
     void mapReferences(std::unordered_set<std::uint32_t>& references) const;
     bool feedAnimal(const glm::vec3& origin, const glm::vec3& direction, Item food, const World* world=nullptr);
     bool tendAnimal(int index, Inventory&, bool offhand, bool creative);
+    // The caller already traced terrain along the same ray. A block wins a tie.
+    MobTarget raycastMobBeforeBlock(const glm::vec3& origin, const glm::vec3& direction,
+                                    float reach, float blockDistance) const;
     MobTarget raycastMob(const glm::vec3& origin,
                          const glm::vec3& direction,
                          float reach,
@@ -455,6 +460,10 @@ private:
         float fleeTimer = 0, angerTimer = 0, memoryTimer = 0, idleTimer = 0,
               wanderPhase = 0;
         glm::vec3 rememberedTarget{0};
+        // Pillager tactics are transient, like attackCooldown and heading.
+        glm::vec2 attackFacing{1, 0}, detourWaypoint{0};
+        float attackWindup = 0, detourTimer = 0;
+        std::uint32_t attackTargetRevision = 0;
         bool sheared = false;
         float resourceTimer = 0, woolTimer = 0, gait = 0;
         // Presentation only: reconstructed from live state, never serialized.
@@ -504,6 +513,7 @@ private:
     glm::vec3 lastActivePlayerPosition_{0.0f};
     bool hasActivePlayerPosition_ = false;
     unsigned villageNavigationBudget_=0,villageNodesLastTick_=0,villageQueriesLastTick_=0;
+    unsigned pillagerNavigationBudget_ = 0;
     glm::vec2 villageHeading(Animal&,World&,glm::vec3);
     bool villageFooting(const World&,glm::vec2,float,float,float,float&)const;
     void moveVillager(Animal&,World&,glm::vec3,float,glm::vec3&);
@@ -515,11 +525,16 @@ private:
                        const glm::vec2& direction) const;
     glm::vec2 chooseNavigationHeading(Animal& animal, World& world,
                                       const glm::vec2& desired);
+    bool pillagerFooting(const World&, glm::vec2, float height, float low, float high, float& surface) const;
+    glm::vec2 pillagerHeading(Animal&, const World&, const glm::vec3& goal);
+    void updatePillagerTactics(Animal&, float dt, const World&, Player&);
+    void movePillager(Animal&, World&, glm::vec3 move, float dt, glm::vec3& next);
+    static void appendPillagerModel(std::vector<RenderCuboid>&, const Animal&, float scale);
     bool canSeePlayer(const Animal& animal, const World& world,
                       const Player& player, float maximumDistance = 16.0f) const;
     void detonate(const glm::vec3& center, World& world, Player& player);
     void updateArrows(float deltaTime, World& world, Player& player);
-    int targetedAnimal(const glm::vec3& origin, const glm::vec3& direction, float reach) const;
+    MobTarget targetedAnimal(const glm::vec3& origin, const glm::vec3& direction, float reach) const;
     bool releaseDrops(Animal& animal,World* recoveryWorld=nullptr);
     static std::int64_t chunkKey(int x, int z);
 };

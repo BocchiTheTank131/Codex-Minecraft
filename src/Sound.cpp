@@ -183,6 +183,15 @@ struct SoundSystem::Impl {
             for(ma_uint64 i=0;i<samples;++i) peak=std::max(peak,std::abs(frames[i]));
             if(peak>1.0f) for(ma_uint64 i=0;i<samples;++i) frames[i]/=peak;
         };
+        // Test fixtures can exercise gain controls and the stateless demo skips
+        // settings. Silence only their final mix, leaving playback and timing live.
+        std::error_code markerError;
+        if (std::filesystem::is_regular_file(".voxel_test_sandbox",markerError)) {
+            config.onProcess=[](void* user,float* frames,ma_uint64 count) {
+                const auto channels=ma_engine_get_channels(static_cast<ma_engine*>(user));
+                std::fill_n(frames,count*channels,0.f);
+            };
+        }
         if (ma_engine_init(&config, &engine) != MA_SUCCESS) {
             std::cerr << "Audio: output device unavailable; effects disabled\n";
             return;

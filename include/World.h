@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <limits>
@@ -474,6 +475,7 @@ private:
         MeshBounds opaqueBounds;
         MeshBounds waterBounds;
         float buildMilliseconds = 0.0f;
+        std::exception_ptr packingFailure;
     };
     struct FluidCell {
         int x;
@@ -510,6 +512,8 @@ private:
     UndergroundStructures underground21_;
     UndergroundStructures underground23_;
     UndergroundStructures underground24_;
+    UndergroundStructures underground25_;
+    const UndergroundStructures& undergroundGenerator() const;
     std::uint32_t seed_ = 0;
     std::uint32_t generationVersion_ = LatestGeneratorVersion;
     std::unordered_map<std::int64_t, std::unique_ptr<Chunk>> chunks_;
@@ -548,9 +552,9 @@ private:
     std::size_t nextRequestOffset_ = 0;
     int requestRadius_ = -1;
     std::vector<std::thread> workers_;
-    std::atomic<std::int64_t> generationCenterKey_{0};
     std::atomic<std::uint64_t> generationEpoch_{0};
-    std::atomic<int> generationLoadRadius_{7};
+    glm::ivec2 generationCenter_{0};
+    int generationLoadRadius_ = 7;
     std::vector<std::thread> meshWorkers_;
     std::atomic<unsigned> generationWorkerLimit_{1}, meshWorkerLimit_{1};
     std::atomic<unsigned> activeGenerationWorkers_{0};
@@ -566,6 +570,9 @@ private:
     std::uint64_t sampledGeneration_=0,sampledMeshes_=0;
     ChunkStreamingDiagnostics streamingStats_;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> workerFailed_{false};
+    std::exception_ptr workerFailure_; // Published once under generationMutex_.
+    const char* failedWorker_ = nullptr;
     mutable std::mutex meshMutex_;
     std::condition_variable meshCv_;
     std::deque<MeshInput> meshQueue_;
@@ -576,6 +583,7 @@ private:
     unsigned meshWorkersBusy_ = 0;
     std::unordered_map<std::int64_t, std::uint64_t> pendingMeshKeys_;
     std::unordered_set<std::int64_t> priorityDirtyKeys_;
+    std::vector<std::pair<float, std::int64_t>> meshPriorities_;
     std::uint64_t meshEpoch_ = 0;
     std::uint64_t nextMeshIdentity_ = 1;
 
@@ -683,6 +691,11 @@ private:
     void recycleMeshOutput(MeshOutput result);
     void uploadMeshResult(const MeshOutput& result);
     static void packMeshOutput(MeshOutput& result);
+    static void packWorkerMesh(MeshOutput& result);
+    void startStreamingWorkers(StreamingWorkerPlan maximum);
+    void stopStreamingWorkers() noexcept;
+    void setStreamingWorkerLimits(unsigned generation, unsigned mesh);
+    void reportWorkerFailure(const char* worker) noexcept;
     void uploadSharedMesh(Chunk& chunk,const std::vector<PackedTerrainVertex>& vertices,
                           const std::vector<std::uint32_t>& indices,bool transparent);
     void releaseEmptyTerrainPages();

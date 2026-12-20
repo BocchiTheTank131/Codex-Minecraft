@@ -41,12 +41,21 @@ bool World::undergroundReserved(const StructureBox& box) const {
                 if(p.bounds.overlapsXZ(box,8))return true;
     return false;
 }
+const UndergroundStructures& World::undergroundGenerator() const {
+    if (generationVersion_ >= 25) return underground25_;
+    if (generationVersion_ >= 24) return underground24_;
+    if (generationVersion_ >= 23) return underground23_;
+    if (generationVersion_ >= 21) return underground21_;
+    if (generationVersion_ >= 20) return underground20_;
+    return underground_;
+}
+
 std::shared_ptr<const UndergroundPlan> World::undergroundPlan(int rx,int rz) const {
-    return (generationVersion_>=24?underground24_:generationVersion_>=23?underground23_:generationVersion_>=21?underground21_:generationVersion_>=20?underground20_:underground_).plan(rx,rz,[&](int x,int z){const auto t=sampleTerrain(x,z);return UndergroundSite{t.height,t.biome,t.river};},
+    return undergroundGenerator().plan(rx,rz,[&](int x,int z){const auto t=sampleTerrain(x,z);return UndergroundSite{t.height,t.biome,t.river};},
         [&](int x,int y,int z){return dryUndergroundCave(x,y,z);},[&](const StructureBox& b){return undergroundReserved(b);});
 }
 bool World::applyUnderground(int cx,int cz,GeneratedChunk& data) const {
-    return (generationVersion_>=24?underground24_:generationVersion_>=23?underground23_:generationVersion_>=21?underground21_:generationVersion_>=20?underground20_:underground_).apply(cx,cz,data.blocks,data.loot,data.mobs,
+    return undergroundGenerator().apply(cx,cz,data.blocks,data.loot,data.mobs,
         [&](int x,int z){const auto t=sampleTerrain(x,z);return UndergroundSite{t.height,t.biome,t.river};},
         [&](int x,int y,int z){return dryUndergroundCave(x,y,z);},[&](const StructureBox& b){return undergroundReserved(b);},minimumY(),maximumY());
 }

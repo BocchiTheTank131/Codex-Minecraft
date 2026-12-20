@@ -30,6 +30,15 @@ std::uint64_t blockHash(const std::vector<Block>& blocks) {
 }
 struct Pixel {std::uint8_t biome,flags;std::int16_t height;float temperature,humidity,continent,river,erosion,ravine;};
 static_assert(sizeof(Pixel)==28,"V23 map schema");
+constexpr std::array<unsigned, 3> ContinentalSeeds{42, 20260917, 123456789};
+constexpr std::array<unsigned, 2> ContinentalVersions{24, 25};
+constexpr std::array<int, 2> ContinentalExtents{15360, 46080};
+constexpr int ContinentalMapSide = 512;
+
+bool oceanBiome(Biome biome) {
+    return biome == Biome::Ocean || biome == Biome::ColdOcean ||
+           biome == Biome::FrozenOcean || biome == Biome::WarmOcean;
+}
 }
 
 bool World::runExpansionAudit(const std::string& directory,std::string& report,const std::string& mode) const {
@@ -37,7 +46,168 @@ bool World::runExpansionAudit(const std::string& directory,std::string& report,c
         namespace fs=std::filesystem;fs::create_directories(directory);
         unsigned checks=0;
         const auto check=[&](bool ok,const char* label){++checks;if(!ok)throw std::runtime_error(label);};
-        if(mode=="freeze"||mode=="freeze24") {
+        if (mode == "continents-maps") {
+            check(validGeneratorVersion(ContinentalVersions.back()), "V25 is unavailable in this build");
+            std::ofstream metadata(directory + "/map-samples.csv"), biomes(directory + "/map-biomes.csv");
+            metadata << "seed,version,extent,side,sea_level,sampling_ms\n";
+            biomes << "id,biome,ocean\n";
+            for (unsigned id = 0; id < unsigned(Biome::Count); ++id) {
+                const auto biome = static_cast<Biome>(id);
+                biomes << id << ',' << biomeDefinition(biome).name << ',' << oceanBiome(biome) << '\n';
+            }
+            std::vector<Pixel> samples(ContinentalMapSide * ContinentalMapSide);
+            for (unsigned seed : ContinentalSeeds) for (unsigned version : ContinentalVersions) {
+                World world(seed, version);
+                for (int extent : ContinentalExtents) {
+                    const auto start = Clock::now();
+                    for (int z = 0; z < ContinentalMapSide; ++z) for (int x = 0; x < ContinentalMapSide; ++x) {
+                        const auto terrain = world.sampleTerrain(-extent / 2 + x * extent / ContinentalMapSide,
+                                                                 -extent / 2 + z * extent / ContinentalMapSide);
+                        if (unsigned(terrain.biome) >= unsigned(Biome::Count) ||
+                            terrain.height < world.minimumY() || terrain.height >= world.maximumY())
+                            throw std::runtime_error("Continental map sample out of range");
+                        samples[z * ContinentalMapSide + x] = {
+                            static_cast<std::uint8_t>(terrain.biome), 0, static_cast<std::int16_t>(terrain.height),
+                            terrain.temperature, terrain.humidity, terrain.continentalness,
+                            terrain.river, terrain.erosion, terrain.ravine};
+                    }
+                    const double duration = ms(start);
+                    const auto name = "map-" + std::to_string(seed) + "-v" + std::to_string(version) +
+                                      "-" + std::to_string(extent) + ".bin";
+                    std::ofstream file(directory + '/' + name, std::ios::binary);
+                    file.write(reinterpret_cast<const char*>(samples.data()), std::streamsize(samples.size() * sizeof(Pixel)));
+                    check(bool(file), "Continental map export failed");
+                    metadata << seed << ',' << version << ',' << extent << ',' << ContinentalMapSide << ','
+                             << world.seaLevel() << ',' << duration << '\n';
+                    std::cout << name << " sampled in " << duration << " ms" << std::endl;
+                }
+            }
+            check(bool(metadata) && bool(biomes), "Continental map metadata export failed");
+        } else if (mode == "continents-checks") {
+            check(validGeneratorVersion(ContinentalVersions.back()), "V25 is unavailable in this build");
+            std::ofstream spawns(directory + "/spawns.csv"), chunks(directory + "/continent-chunks.csv");
+            spawns << "seed,version,x,y,z,search_ms,origin_distance\n";
+            chunks << "seed,version,chunk_x,chunk_z,fresh_ms,interleaved_ms,block_hash,block_bytes,loot,mobs\n";
+            const auto sameChunk = [](const GeneratedChunk& a, const GeneratedChunk& b) {
+                const auto sameLoot = [](const auto& l, const auto& r) {
+                    return l.x == r.x && l.y == r.y && l.z == r.z && l.table == r.table && l.salt == r.salt;
+                };
+                const auto sameMob = [](const auto& l, const auto& r) {
+                    return l.x == r.x && l.y == r.y && l.z == r.z && l.hostile == r.hostile;
+                };
+                return a.x == b.x && a.z == b.z && a.hasStructure == b.hasStructure && a.blocks == b.blocks &&
+                       std::equal(a.loot.begin(), a.loot.end(), b.loot.begin(), b.loot.end(), sameLoot) &&
+                       std::equal(a.mobs.begin(), a.mobs.end(), b.mobs.begin(), b.mobs.end(), sameMob);
+            };
+            const auto sameTerrain = [](const TerrainSample& a, const TerrainSample& b) {
+                return a.height == b.height && a.biome == b.biome && a.continentalness == b.continentalness &&
+                       a.river == b.river && a.riverWaterY == b.riverWaterY && a.erosion == b.erosion &&
+                       a.ravine == b.ravine && a.temperature == b.temperature && a.humidity == b.humidity;
+            };
+            // Include shared edges on both sides of zero and coordinates remote from any spawn.
+            const std::array<glm::ivec2, 10> coordinates{{{-3011,2741},{-1,-1},{0,-1},{-1,0},{0,0},
+                {0,1},{1,0},{1,1},{-128,123},{377,-911}}};
+            constexpr std::size_t ColumnsPerChunk = 4;
+            struct Reference {
+                GeneratedChunk chunk;
+                std::array<TerrainSample, ColumnsPerChunk> columns;
+                double milliseconds;
+            };
+            const auto nearbyColumns = [](const World& world, glm::ivec2 chunk) {
+                std::array<TerrainSample, ColumnsPerChunk> columns;
+                const int x = chunk.x * CHUNK_SIZE, z = chunk.y * CHUNK_SIZE;
+                columns[0] = world.sampleTerrain(x - 1, z - 1);
+                columns[1] = world.sampleTerrain(x, z - 1);
+                columns[2] = world.sampleTerrain(x - 1, z);
+                columns[3] = world.sampleTerrain(x, z);
+                return columns;
+            };
+            // Construct references on fresh threads so neither version's expected
+            // output can inherit the other's thread-local column or river cache.
+            std::map<std::pair<unsigned, unsigned>, std::vector<Reference>> references;
+            for (unsigned seed : ContinentalSeeds) for (unsigned version : ContinentalVersions) {
+                references[{seed, version}] = std::async(std::launch::async, [&, seed, version] {
+                    World world(seed, version);
+                    std::vector<Reference> data;
+                    data.reserve(coordinates.size());
+                    for (const auto coordinate : coordinates) {
+                        const auto start = Clock::now();
+                        auto chunk = world.generateChunkData(coordinate.x, coordinate.y);
+                        const auto duration = ms(start);
+                        data.push_back({std::move(chunk), nearbyColumns(world, coordinate), duration});
+                    }
+                    return data;
+                }).get();
+            }
+            for (unsigned seed : ContinentalSeeds) {
+                std::array<std::unique_ptr<World>, ContinentalVersions.size()> worlds;
+                for (std::size_t variant = 0; variant < worlds.size(); ++variant)
+                    worlds[variant] = std::make_unique<World>(seed, ContinentalVersions[variant]);
+
+                // Reverse chunk order and alternate V24/V25 on the same thread.
+                // In alternate iterations V25 starts, so both directions are exercised.
+                for (std::size_t i = coordinates.size(); i-- > 0;) for (std::size_t k = 0; k < worlds.size(); ++k) {
+                    const auto variant = (i + k) % worlds.size();
+                    const auto version = ContinentalVersions[variant];
+                    auto& world = *worlds[variant];
+                    const auto coordinate = coordinates[i];
+                    const auto& reference = references.at({seed, version})[i];
+                    const auto columns = nearbyColumns(world, coordinate);
+                    check(std::equal(columns.begin(), columns.end(), reference.columns.begin(), sameTerrain),
+                          "Cross-version cache changed a border terrain column");
+                    const auto begin = Clock::now();
+                    const auto actual = world.generateChunkData(coordinate.x, coordinate.y);
+                    const double elapsed = ms(begin);
+                    check(sameChunk(reference.chunk, actual), "Cross-version or reverse order changed chunk contents");
+                    chunks << seed << ',' << version << ',' << coordinate.x << ',' << coordinate.y << ','
+                           << reference.milliseconds << ',' << elapsed << ',' << blockHash(actual.blocks) << ','
+                           << actual.blocks.size() * sizeof(Block) << ',' << actual.loot.size() << ',' << actual.mobs.size() << '\n';
+                }
+
+                for (std::size_t variant = 0; variant < worlds.size(); ++variant) {
+                    auto& world = *worlds[variant];
+                    const auto version = ContinentalVersions[variant];
+                    const auto start = Clock::now();
+                    const auto spawn = world.findSurvivalSpawnNear(0, 0);
+                    const double searchMs = ms(start);
+                    check(world.findSurvivalSpawnNear(0, 0) == spawn, "Spawn position is not repeatable");
+                    world.prepareSpawnTerrain(spawn);
+                    const Player player(spawn);
+                    const auto lower = player.aabbMinimum(), upper = player.aabbMaximum();
+                    check(world.collisionReady(lower, upper), "Spawn footprint was not loaded");
+                    check(!world.aabbIntersectsSolid(lower, upper) &&
+                          !world.aabbTouchesBlock(lower, upper, Block::Water) &&
+                          !world.aabbTouchesBlock(lower, upper, Block::Lava) &&
+                          !world.aabbTouchesBlock(lower, upper, Block::Cactus) &&
+                          world.aabbIntersectsSolid(lower - glm::vec3(0, .12f, 0),
+                                                    {upper.x, lower.y, upper.z}), "Spawn body or footing is unsafe");
+                    spawns << seed << ',' << version << ',' << spawn.x << ',' << spawn.y << ',' << spawn.z << ','
+                           << searchMs << ',' << std::hypot(spawn.x, spawn.z) << '\n';
+
+                    if (Persistence::enabled()) {
+                        const auto cell = glm::ivec3(glm::floor(spawn));
+                        constexpr int OverlayY = 300;
+                        world.setBlock(cell.x, OverlayY, cell.z, Block::Glass);
+                        const auto file = directory + "/roundtrip-" + std::to_string(seed) + "-v" +
+                                          std::to_string(version) + ".vxw";
+                        check(world.saveWorld(file, spawn), "Generator round-trip save failed");
+                        World reloaded(seed, ContinentalVersions[1 - variant]);
+                        glm::vec3 position;
+                        check(reloaded.loadWorld(file, position) && reloaded.generationVersion() == int(version) &&
+                              position == spawn, "Reload did not honor the saved generator");
+                        reloaded.prepareSpawnTerrain(position);
+                        check(reloaded.getBlock(cell.x, OverlayY, cell.z) == Block::Glass, "Explored overlay lost on reload");
+                        const auto far = coordinates.front();
+                        check(!reloaded.hasLoadedChunkAt(far.x * CHUNK_SIZE, far.y * CHUNK_SIZE) &&
+                              sameChunk(references.at({seed, version}).front().chunk,
+                                        reloaded.generateChunkData(far.x, far.y)), "Reload changed unexplored terrain or markers");
+                    }
+                    std::cout << "V" << version << " seed " << seed << " native spawn " << spawn.x << ','
+                              << spawn.y << ',' << spawn.z << std::endl;
+                }
+            }
+            check(bool(spawns) && bool(chunks), "Continental fixture evidence export failed");
+        } else if(mode=="freeze"||mode=="freeze24") {
             const unsigned exportVersion=mode=="freeze24"?24:23;
             std::ofstream index(directory+"/chunks.csv"),stages(directory+"/stages.csv");
             index<<"seed,version,x,z,repeat,ms,hash,block_bytes\n";
@@ -165,7 +335,7 @@ bool World::runExpansionAudit(const std::string& directory,std::string& report,c
                     const auto save=directory+"/spawn-roundtrip.vxw";
                     check(w->saveWorld(save,p),"Spawn save failed");
                     auto loaded=std::make_unique<World>(seed);glm::vec3 restored;
-                    check(loaded->loadWorld(save,restored)&&loaded->generationVersion()==version&&restored==p,"Saved world generator changed");
+                    check(loaded->loadWorld(save,restored)&&loaded->generationVersion()==int(version)&&restored==p,"Saved world generator changed");
                     check(loaded->generateChunkData(-19,27).blocks==w->generateChunkData(-19,27).blocks,"Unexplored saved terrain changed");
                 }
                 std::cout<<"Spawn "<<i<<" V"<<version<<" safe; cave "<<nearest<<std::endl;
@@ -374,12 +544,12 @@ bool World::runExpansionAudit(const std::string& directory,std::string& report,c
                 const glm::vec3 position(1.5f,100.f,-1.5f);glm::vec3 restored;
                 check(saved->saveWorld(path,position),"Versioned world save failed");
                 auto loaded=std::make_unique<World>(991);
-                check(loaded->loadWorld(path,restored)&&loaded->generationVersion()==version&&restored==position,"Historical generator migrated on load");
+                check(loaded->loadWorld(path,restored)&&loaded->generationVersion()==int(version)&&restored==position,"Historical generator migrated on load");
                 check(loaded->generateChunkData(-17,31).blocks==saved->generateChunkData(-17,31).blocks,"Historical unexplored chunk changed after upgrade");
                 std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
                 file.seekp(36);const unsigned invalid=LatestGeneratorVersion+1;file.write(reinterpret_cast<const char*>(&invalid),4);file.close();
                 const auto old=restored;
-                check(!loaded->loadWorld(path,restored)&&restored==old&&loaded->generationVersion()==version,"Invalid generator partially mutated active world");
+                check(!loaded->loadWorld(path,restored)&&restored==old&&loaded->generationVersion()==int(version),"Invalid generator partially mutated active world");
             }
             std::ofstream generation(directory+"/generation.csv"),vegetation(directory+"/vegetation.csv");
             generation<<"seed,version,x,z,repeat,ms,hash,bytes\n";
@@ -461,6 +631,7 @@ bool World::runExpansionAudit(const std::string& directory,std::string& report,c
                 std::cout<<"Generation seed "<<seed<<" V"<<version<<" deterministic"<<std::endl;
             }
         }
-        report="V23 "+mode+": "+std::to_string(checks)+" checks passed";return true;
-    }catch(const std::exception& e){report=std::string("V23 ")+mode+" failed: "+e.what();return false;}
+        const auto audit = mode.rfind("continents-", 0) == 0 ? "V24/V25 " : "V23 ";
+        report=audit+mode+": "+std::to_string(checks)+" checks passed";return true;
+    }catch(const std::exception& e){report="Generation "+mode+" failed: "+e.what();return false;}
 }

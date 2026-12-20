@@ -13,8 +13,11 @@ validation=ROOT/('build/v'+version.replace('.','')+'-validation')
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output',type=Path,default=validation/'generated')
 parser.add_argument('--skip-build',action='store_true')
+parser.add_argument('--driver',type=Path,help='Use a matching prebuilt StabilityDriver with --skip-build')
 parser.add_argument('--check',action='store_true')
 args=parser.parse_args()
+if args.driver and not args.skip_build:
+    parser.error('--driver requires --skip-build')
 assets=ROOT/'assets';manifest=assets/'inventory_previews.json'
 inputs=['tools/requirements-thumbnails.txt','include/VisualLighting.h','include/Renderer.h','src/World.cpp','src/Renderer.cpp','src/Building.cpp','src/Definitions.cpp','src/Transportation.cpp',
         'include/Block.h','include/Survival.h','include/BuildingContent.inc','include/Definitions.h',
@@ -50,7 +53,7 @@ if not args.skip_build:
     subprocess.run(['cmake','--build',str(ROOT/'build/installed-release'),'--config','Release','--parallel','4','--','/nodeReuse:false'],check=True)
     subprocess.run(['cmake','-S',str(ROOT/'tests/stability'),'-B',str(validation/'driver'),'-G','Visual Studio 18 2026','-A','x64'],check=True)
     subprocess.run(['cmake','--build',str(validation/'driver'),'--config','Release','--parallel','2','--','/nodeReuse:false'],check=True)
-driver=validation/'driver/Release/StabilityDriver.exe'
+driver=args.driver.resolve(strict=True) if args.driver else validation/'driver/Release/StabilityDriver.exe'
 with (output/'native-export.log').open('w') as log:
     subprocess.run([str(driver),'--icons-export',str(output),str(source)],check=True,stdout=log,stderr=subprocess.STDOUT)
 blob=(output/'thumbnails-128.rgba').read_bytes();width,height=struct.unpack('<ii',blob[:8]);assert width==1280 and len(blob)==8+width*height*4

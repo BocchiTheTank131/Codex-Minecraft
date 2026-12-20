@@ -3,9 +3,78 @@
 #include <cmath>
 #include <stdexcept>
 
+void World::startStreamingWorkers(StreamingWorkerPlan maximum) {
+    workers_.reserve(maximum.generation);
+    meshWorkers_.reserve(maximum.mesh);
+    try {
+        for (unsigned i = 0; i < maximum.generation; ++i) {
+            workers_.emplace_back([this, i] {
+                try {
+                    workerLoop(i);
+                } catch (...) {
+                    reportWorkerFailure("generation");
+                }
+            });
+        }
+        for (unsigned i = 0; i < maximum.mesh; ++i) {
+            meshWorkers_.emplace_back([this, i] {
+                try {
+                    meshWorkerLoop(i);
+                } catch (...) {
+                    reportWorkerFailure("meshing");
+                }
+            });
+        }
+    } catch (...) {
+        // A partially started pool must join before the constructor unwinds.
+        stopStreamingWorkers();
+        throw;
+    }
+}
+
+void World::stopStreamingWorkers() noexcept {
+    {
+        // The stop transition must be synchronized with each wait predicate.
+        std::scoped_lock lock(generationMutex_, meshMutex_);
+        stopping_ = true;
+    }
+    generationCv_.notify_all();
+    meshCv_.notify_all();
+    for (auto& worker : workers_)
+        if (worker.joinable()) worker.join();
+    for (auto& worker : meshWorkers_)
+        if (worker.joinable()) worker.join();
+}
+
+void World::reportWorkerFailure(const char* worker) noexcept {
+    std::lock_guard<std::mutex> lock(generationMutex_);
+    if (workerFailed_)
+        return;
+    workerFailure_ = std::current_exception();
+    failedWorker_ = worker;
+    workerFailed_.store(true, std::memory_order_release);
+}
+
+void World::setStreamingWorkerLimits(unsigned generation, unsigned mesh) {
+    if (generationWorkerLimit_ != generation) {
+        {
+            std::lock_guard<std::mutex> lock(generationMutex_);
+            generationWorkerLimit_ = generation;
+        }
+        generationCv_.notify_all();
+    }
+    if (meshWorkerLimit_ != mesh) {
+        {
+            std::lock_guard<std::mutex> lock(meshMutex_);
+            meshWorkerLimit_ = mesh;
+        }
+        meshCv_.notify_all();
+    }
+}
+
 void World::workerLoop(unsigned workerIndex) {
     while (!stopping_) {
-        GenerationRequest request;
+        GenerationRequest request{};
         RetiredChunkPayload payload;
         bool releasing=false;
         {
@@ -28,40 +97,44 @@ void World::workerLoop(unsigned workerIndex) {
             --activePayloadReleases_;
             continue;
         }
-        const auto relevant = [&] {
-            if(request.epoch!=generationEpoch_.load(std::memory_order_acquire)) return false;
-            const std::uint64_t center = static_cast<std::uint64_t>(
-                generationCenterKey_.load(std::memory_order_relaxed));
-            const int centerX = static_cast<std::int32_t>(center >> 32U);
-            const int centerZ = static_cast<std::int32_t>(center);
-            const int radius = generationLoadRadius_.load(std::memory_order_relaxed) + 1;
-            const std::int64_t dx = static_cast<std::int64_t>(request.x) - centerX;
-            const std::int64_t dz = static_cast<std::int64_t>(request.y) - centerZ;
-            return std::int64_t(dx) * dx + std::int64_t(dz) * dz <= radius * radius;
-        };
-        if (!relevant()) {
-            std::lock_guard<std::mutex> lock(generationMutex_);
-            if(request.epoch==generationEpoch_.load()) pendingKeys_.erase(chunkKey(request.x, request.y));
-            continue;
-        }
         ++activeGenerationWorkers_;
         const auto generationStart=std::chrono::steady_clock::now();
-        GeneratedChunk generated = generateChunkData(request.x, request.y);
+        GeneratedChunk generated;
+        try {
+            generated = generateChunkData(request.x, request.y);
+        } catch (...) {
+            --activeGenerationWorkers_;
+            throw;
+        }
         generationMicroseconds_.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-generationStart).count(),std::memory_order_relaxed);
         generated.epoch=request.epoch;
         --activeGenerationWorkers_;
         ++generationCompleted_;
         {
             std::lock_guard<std::mutex> lock(generationMutex_);
-            if (relevant())
+            if (stopping_ || request.epoch != generationEpoch_.load())
+                continue;
+            const int radius = generationLoadRadius_ + 1;
+            const auto dx = std::int64_t(request.x) - generationCenter_.x;
+            const auto dz = std::int64_t(request.y) - generationCenter_.y;
+            if (dx * dx + dz * dz <= radius * radius)
                 completedQueue_.push_back(std::move(generated));
-            else if(request.epoch==generationEpoch_.load())
+            else
                 pendingKeys_.erase(chunkKey(request.x, request.y));
         }
     }
 }
 
 void World::updateStreaming(const glm::vec3& playerPosition, int meshBudget) {
+    if (workerFailed_.load(std::memory_order_acquire)) {
+        try {
+            std::rethrow_exception(workerFailure_);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("Terrain ") + failedWorker_ + " worker: " + error.what());
+        } catch (...) {
+            throw std::runtime_error(std::string("Unknown failure in terrain ") + failedWorker_ + " worker");
+        }
+    }
     if(!std::isfinite(playerPosition.x)||!std::isfinite(playerPosition.y)||!std::isfinite(playerPosition.z)||std::abs(double(playerPosition.x))>30000000||std::abs(double(playerPosition.z))>30000000)return;
     using Clock=std::chrono::steady_clock;
     const auto start=Clock::now();
@@ -81,9 +154,6 @@ void World::updateStreaming(const glm::vec3& playerPosition, int meshBudget) {
     if (!streamCenterValid_ || requestRadius_<0 || streamCenter_.x != centerX || streamCenter_.y != centerZ) {
         terrainReuseUntil_=start+std::chrono::seconds(2);
         streamCenter_ = {centerX, centerZ};streamCenterValid_=true;
-        generationLoadRadius_.store(
-            std::max(renderDistance_, simulationDistance_), std::memory_order_relaxed);
-        generationCenterKey_.store(chunkKey(centerX, centerZ), std::memory_order_relaxed);
         nextRequestOffset_ = 0;
         discardObsoleteRequests(centerX, centerZ);
         const auto unloadStart=Clock::now();
@@ -132,10 +202,10 @@ void World::updateStreaming(const glm::vec3& playerPosition, int meshBudget) {
         sampledGeneration_=gen; sampledMeshes_=mesh; lastStreamingSample_=end;
         // When meshes lag, rebalance CPU toward mesh workers. The generation
         // admission queue stays bounded and resumes automatically on recovery.
-        generationWorkerLimit_=dirtySet_.size()>workerPlan_.mesh*128 ?
+        const auto generationLimit = dirtySet_.size()>workerPlan_.mesh*128 ?
             std::min(workerPlan_.generation,2U):workerPlan_.generation;
-        meshWorkerLimit_=std::min(workerPlan_.mesh,std::max(1U,unsigned(dirtySet_.size()+31)/32));
-        generationCv_.notify_all(); meshCv_.notify_all();
+        const auto meshLimit = std::min(workerPlan_.mesh,std::max(1U,unsigned(dirtySet_.size()+31)/32));
+        setStreamingWorkerLimits(generationLimit, meshLimit);
     }
 }
 
@@ -179,8 +249,7 @@ void World::setStreamingQuality(ChunkStreamingQuality quality) {
     workerPlan_=streamingWorkerPlan(availableStreamingProcessors(),quality);
     workerPlan_.generation=std::min(workerPlan_.generation,unsigned(workers_.size()));
     workerPlan_.mesh=std::min(workerPlan_.mesh,unsigned(meshWorkers_.size()));
-    generationWorkerLimit_=workerPlan_.generation; meshWorkerLimit_=workerPlan_.mesh;
-    generationCv_.notify_all(); meshCv_.notify_all();
+    setStreamingWorkerLimits(workerPlan_.generation, workerPlan_.mesh);
 }
 
 void World::setStreamingView(const glm::vec3& direction,float frameMilliseconds) {
@@ -205,18 +274,20 @@ ChunkStreamingDiagnostics World::streamingDiagnostics() const {
 }
 
 void World::reprioritizeStreaming() {
-    std::vector<std::int64_t> ready;
-    ready.reserve(dirtySet_.size());
-    {
-        std::lock_guard<std::mutex> lock(meshMutex_);
-        for(const auto key:dirtySet_) if(chunks_.find(key)!=chunks_.end() && pendingMeshKeys_.find(key)==pendingMeshKeys_.end()) ready.push_back(key);
-    }
     const auto score=[&](std::int64_t key) {
         const int x=static_cast<std::int32_t>(std::uint64_t(key)>>32),z=static_cast<std::int32_t>(key);
         return streamingPriority(x-streamCenter_.x,z-streamCenter_.y,streamingForward_,priorityDirtyKeys_.count(key)!=0);
     };
-    std::sort(ready.begin(),ready.end(),[&](auto a,auto b) {const auto sa=score(a),sb=score(b);return sa==sb?a<b:sa<sb;});
-    dirtyQueue_.assign(ready.begin(),ready.end());
+    // Pending mesh identities and live chunks are owned by the main thread.
+    meshPriorities_.clear();
+    for (const auto key : dirtySet_) {
+        if (chunks_.find(key) != chunks_.end() && pendingMeshKeys_.count(key) == 0)
+            meshPriorities_.emplace_back(score(key), key);
+    }
+    std::sort(meshPriorities_.begin(), meshPriorities_.end());
+    dirtyQueue_.resize(meshPriorities_.size());
+    std::transform(meshPriorities_.begin(), meshPriorities_.end(), dirtyQueue_.begin(),
+        [](const auto& entry) { return entry.second; });
     {
         std::lock_guard<std::mutex> lock(meshMutex_);
         const auto compare=[&](const auto& a,const auto& b){return score(chunkKey(a.x,a.z))<score(chunkKey(b.x,b.z));};
@@ -269,15 +340,12 @@ void World::dispatchMeshJobs(int budget) {
             continue;
         }
         const bool priority = priorityDirtyKeys_.find(key) != priorityDirtyKeys_.end();
-        {
-            std::lock_guard<std::mutex> lock(meshMutex_);
-            if (pendingMeshKeys_.find(key) != pendingMeshKeys_.end())
-                continue;
-            const std::size_t limit = priority ? MaximumMeshJobs : MaximumBackgroundJobs;
-            if (pendingMeshKeys_.size() >= limit) {
-                dirtyQueue_.push_front(key);
-                break;
-            }
+        if (pendingMeshKeys_.count(key))
+            continue;
+        const std::size_t limit = priority ? MaximumMeshJobs : MaximumBackgroundJobs;
+        if (pendingMeshKeys_.size() >= limit) {
+            dirtyQueue_.push_front(key);
+            break;
         }
         // Coalesce arrivals: an absent required halo neighbor would make
         // this halo obsolete as soon as generation integrates it.
@@ -309,6 +377,15 @@ void World::packMeshOutput(MeshOutput& result) {
     TerrainPacking::indexQuads(result.opaque,result.packedOpaque,result.opaqueIndices);
     TerrainPacking::indexQuads(result.water,result.packedWater,result.waterIndices);
 }
+
+void World::packWorkerMesh(MeshOutput& result) {
+    try {
+        packMeshOutput(result);
+    } catch (const std::logic_error&) {
+        result.packingFailure = std::current_exception();
+    }
+}
+
 void World::meshWorkerLoop(unsigned workerIndex) {
     MeshOutput scratch; // Private full-precision build storage, never queued/shared.
     while (!stopping_) {
@@ -335,19 +412,30 @@ void World::meshWorkerLoop(unsigned workerIndex) {
             scratch.packedOpaque=std::move(reusable.packedOpaque);
             scratch.packedWater=std::move(reusable.packedWater);
             scratch.opaqueIndices=std::move(reusable.opaqueIndices);scratch.waterIndices=std::move(reusable.waterIndices);
-            result=buildMesh(input,std::move(scratch));
-            const auto packingStart=std::chrono::steady_clock::now();
-            packMeshOutput(result);
-            result.buildMilliseconds+=std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-packingStart).count();
+            try {
+                result = buildMesh(input, std::move(scratch));
+                const auto packingStart = std::chrono::steady_clock::now();
+                packWorkerMesh(result);
+                result.buildMilliseconds += std::chrono::duration<float,std::milli>(
+                    std::chrono::steady_clock::now() - packingStart).count();
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(meshMutex_);
+                --meshWorkersBusy_;
+                throw;
+            }
             scratch.opaque=std::move(result.opaque);scratch.water=std::move(result.water);
             if(scratch.opaque.capacity()>2U*1024U*1024U/sizeof(VoxelVertex)) std::vector<VoxelVertex>().swap(scratch.opaque);
             if(scratch.water.capacity()>1024U*1024U/sizeof(VoxelVertex)) std::vector<VoxelVertex>().swap(scratch.water);
-            ++meshCompleted_;
+            if (!result.packingFailure) ++meshCompleted_;
         }
         {
             std::lock_guard<std::mutex> lock(meshMutex_);
             --meshWorkersBusy_;
-            if (!stopping_)
+            // An unloaded chunk has no consumer for this identity. A changed
+            // revision on a live chunk still posts a result to trigger a requeue.
+            const bool unloaded = input.revisionToken &&
+                input.revisionToken->load(std::memory_order_acquire) == UINT64_MAX;
+            if (!stopping_ && input.epoch == meshEpoch_ && !unloaded)
                 completedMeshes_.push_back(std::move(result));
             input.revisionToken.reset();
             // Immutable inputs remain worker-owned until the build finishes.
@@ -367,6 +455,7 @@ void World::recycleMeshOutput(MeshOutput result) {
         std::vector<VoxelVertex>().swap(result.water);
     result.opaque.clear();
     result.water.clear();
+    result.packingFailure = nullptr;
     result.packedOpaque.clear();result.packedWater.clear();
     result.opaqueIndices.clear();result.waterIndices.clear();
     if(result.opaqueIndices.capacity()>1024U*1024U/4)std::vector<std::uint32_t>().swap(result.opaqueIndices);

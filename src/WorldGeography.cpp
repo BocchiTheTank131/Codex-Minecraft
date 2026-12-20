@@ -59,7 +59,8 @@ World::TerrainSample World::sampleTerrainGeography(int worldX, int worldZ) const
     const float wx = x + warpX, wz = z + warpZ;
     // A non-lattice slice removes the zero-height lattice's preferred land
     // bridges. The regional octave remains subordinate to the continent field.
-    const auto geography22 = generationVersion_>=22 ? GeographicDiversity::coast(continentalNoise_,wx,wz) : GeographicDiversity::Coast{};
+    const auto geography22 = generationVersion_>=25 ? GeographicDiversity::coastV25(continentalNoise_,wx,wz) :
+        generationVersion_>=22 ? GeographicDiversity::coast(continentalNoise_,wx,wz) : GeographicDiversity::Coast{};
     const float continent = generationVersion_>=22 ? geography22.continent : generationVersion_>=18 ? continentalNoise_.fractal3D(
         wx*.00019f+.371f,.371f,wz*.00019f-.613f,2,2.f,.23f) :
         continentalNoise_.fractal2D(wx*(generationVersion_>=17?.00014f:.00010f)+.371f,
@@ -144,6 +145,7 @@ float World::drainageContinent(int worldX,int worldZ) const {
     const float x=float(worldX),z=float(worldZ);
     const float wx=x+erosionNoise_.noise(x*.00014f+17.31f,0,z*.00014f-29.73f)*700.f;
     const float wz=z+erosionNoise_.noise(x*.00014f-63.19f,0,z*.00014f+41.57f)*700.f;
+    if (generationVersion_ >= 25) return GeographicDiversity::coastV25(continentalNoise_, wx, wz).continent;
     if(generationVersion_>=22) return GeographicDiversity::coast(continentalNoise_,wx,wz).continent;
     const float continent=continentalNoise_.fractal3D(wx*.00019f+.371f,.371f,wz*.00019f-.613f,2,2.f,.23f);
     const float coast=continentalNoise_.fractal2D(wx*.00055f+91.417f,wz*.00055f-37.283f,2,2.f,.25f);

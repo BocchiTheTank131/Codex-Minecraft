@@ -178,7 +178,7 @@ void Automation::tick(World& w,SurvivalWorld& mobs,const Player* player,float li
    if(pair&&upper){dirty_.insert(p-glm::ivec3(0,1,0));continue;}
    if(pair){auto q=p+glm::ivec3(0,1,0);auto mate=at(w,q);if(!ready(w,q)||!nodes_.count(q)||(isDoor(b)?!isDoor(mate)||!isDoorUpper(mate)||doorFacing(mate)!=doorFacing(b)||doorHingeRight(mate)!=doorHingeRight(b):blockType(mate)!=t||!(blockProperties(mate)&16)))continue;signal=std::max(input(w,p),input(w,q));}
    if(bool(signal)!=bool(n.input)){
-    const bool open=signal>0;auto desired=isDoor(b)?doorBlock(doorFacing(b),false,doorHingeRight(b),open):blockState(b,open?props|8:props&~8);
+    const bool open=signal>0;auto desired=isDoor(b)?doorBlock(doorFacing(b),false,doorHingeRight(b),open):blockState(b,std::uint16_t(open?props|8:props&~8));
     // Even an already-closed manual override must acknowledge the falling
     // electrical edge. Commit the input together with both physical halves.
     changes_.push_back({pos,b,desired,n.revision,signal});

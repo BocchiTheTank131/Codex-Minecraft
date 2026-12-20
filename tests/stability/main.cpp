@@ -14,11 +14,13 @@ int runVillageTests(int,char**);
 #include <limits>
 #include <cstring>
 #include <chrono>
+#include <atomic>
 #include "InputManager.h"
 #include "UIManager.h"
 #include "CommandSystem.h"
 #include "ChatUI.h"
 #include "Game.h"
+#include "Persistence.h"
 #include "SaveFile.h"
 #include "Weather.h"
 #include "Sound.h"
@@ -114,7 +116,16 @@ int main(int argc,char** argv){
     // This harness cannot operate on the current profile. Every run gets a new
     // isolated fixture; evidence is kept for inspection, never auto-deleted.
     auto root=std::filesystem::temp_directory_path()/ ("VoxelFrontier-stability-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(root);std::filesystem::current_path(root);
+    std::filesystem::create_directories(root);
+    if(!std::ofstream(root/".voxel_test_sandbox"))return 1;
+    std::ofstream settings(root/"voxel_settings.cfg");
+    settings << "master_volume=0\n";
+    settings.close();
+    if (!settings) {
+        std::cerr << "Could not write muted audio settings for the isolated fixture\n";
+        return 1;
+    }
+    std::filesystem::current_path(root);
     std::cout<<"Isolated fixture: "<<root<<std::endl;
     try{return StabilityTest::run(argc,argv);}catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}
 }
@@ -181,6 +192,40 @@ int StabilityTest::run(int argc,char** argv){
   Block invalid;log("invalid_state_rejected",!blockFromSaveId(0xffffffffU,invalid));
   std::cout<<"ordinary bytes=98304; decorated fallback="<<ordinary.storageBytes()<<std::endl;return 0;
  }
+ if(argc>1 && std::string(argv[1])=="--checkpoint-generator") {
+  if(argc!=3 || !std::filesystem::path(argv[2]).is_absolute() || !Persistence::enabled())
+   throw std::runtime_error("Generator checkpoint test requires the full game and an absolute output path");
+  const std::filesystem::path output=argv[2];
+  std::filesystem::create_directories(output);
+  char app[]="generator-checkpoint", generator[]="--generator=24";
+  char* historicalArgs[]={app,generator};
+  Game historical;if(!historical.initialize(2,historicalArgs))return 5;
+  glfwHideWindow(historical.window_);
+  const auto saved=WorldLibrary::create("Generator V24 checkpoint",42,GameMode::Survival,false);
+  historical.playSavedWorld(saved);
+  log("explicit_V24_game_creates_V24_world",historical.world_&&historical.world_->generationVersion()==24);
+  auto edit=glm::ivec3(glm::floor(historical.player_->position()));edit.y=300;
+  historical.world_->setBlock(edit.x,edit.y,edit.z,Block::Stone);
+  log("V24_snapshot_queued",historical.saveAll(true));historical.pollSave(true);
+  log("V24_checkpoint_verified",std::filesystem::is_regular_file(saved.directory/"voxel_world.vxw")&&
+      SaveFile::verifyCheckpoint(saved.directory.string()));
+  historical.saveOnExit_=false;historical.shutdown();
+
+  char* args[]={app};
+  Game reopened;if(!reopened.initialize(1,args))return 5;
+  glfwHideWindow(reopened.window_);reopened.playSavedWorld(saved);
+  log("default_game_reopens_V24_with_edits",reopened.fixtureGenerator_==LatestGeneratorVersion&&reopened.world_&&
+      reopened.world_->generationVersion()==24&&reopened.world_->getBlock(edit.x,edit.y,edit.z)==Block::Stone);
+  reopened.returnToMainMenu();
+  const auto fresh=WorldLibrary::create("Latest generator checkpoint",42,GameMode::Survival,false);
+  reopened.playSavedWorld(fresh);
+  log("fresh_game_uses_latest_generator",reopened.world_&&reopened.world_->generationVersion()==LatestGeneratorVersion);
+  std::ofstream results(output/"results.json");
+  results<<"{\"verified_legacy_generator\":24,\"default_generator\":"<<reopened.world_->generationVersion()<<"}\n";
+  results.close();
+  if(!results)throw std::runtime_error("Could not write generator checkpoint evidence");
+  reopened.saveOnExit_=false;reopened.shutdown();return 0;
+ }
  if(argc>1 && std::string(argv[1])=="--checkpoint") {
   Game g;char app[]="checkpoint-regression";char* args[]={app};if(!g.initialize(1,args))return 5;glfwHideWindow(g.window_);
   const auto selected=WorldLibrary::create("Metadata regression",42,GameMode::Survival,true);
@@ -205,6 +250,18 @@ int StabilityTest::run(int argc,char** argv){
   log("background_save_coalesced",g.saveAll(true)&&g.saveQueued_);g.pollSave(true);
   const auto persisted=WorldLibrary::inspectReserved(selected.directory);
   log("background_latest_state_committed",persisted.mode==GameMode::Survival && persisted.time==WorldTime::NightSeconds && SaveFile::verifyCheckpoint(selected.directory.string()));
+  auto generation=[&]{
+    std::ifstream f(selected.directory/"checkpoint.manifest");std::string magic;std::uint64_t value=0;
+    if(!(f>>magic>>value)||magic!="VXMAN1")throw std::runtime_error("Missing checkpoint generation");
+    return value;
+  };
+  const auto beforeManual=generation();
+  log("manual_save_while_coalesced",command("/time set noon")&&g.saveAll(true)&&
+      command("/time set night")&&g.saveAll(true)&&g.saveQueued_&&g.saveAll());
+  log("manual_save_commits_latest_once",generation()==beforeManual+2&&!g.saveQueued_&&
+      WorldLibrary::inspectReserved(selected.directory).time==WorldTime::NightSeconds);
+  log("manual_save_preserves_distinct_backup",SaveFile::copyPrevious(selected.directory.string(),"manual-previous")&&
+      WorldLibrary::inspectReserved("manual-previous").time==WorldTime::NoonSeconds);
   log("owned_metadata_cannot_bypass_session",!WorldLibrary::setCheats(selected,false));
   log("active_metadata_serializer_guard",!g.saveWorldMetadata());
   const auto beforeGuard=snapshot(selected.directory);
@@ -225,12 +282,18 @@ int StabilityTest::run(int argc,char** argv){
   // Deterministically introduce external/old-client corruption before the worker
   // verifies its immutable snapshot. The worker must classify it as permanent.
   auto status=std::make_shared<SaveFile::CommitStatus>();
-  {SaveFile::Checkpoint batch((selected.directory/"save.checkpoint").string());log("worker_fixture_ready",batch.ready());
-   log("worker_fixture_staged",SaveFile::write((selected.directory/"world_seed.txt").string(),std::ios::out,[](std::ofstream& f){f<<"42\nsurvival\n500\nTIME_CYCLE1 1200\n";return true;}));
-   {std::ofstream legacy(selected.directory/"world_seed.txt");legacy<<"42\ncreative\n600\nTIME_CYCLE1 1200\n";}
-   restarted.pendingSaveStatus_=status;restarted.pendingSave_=batch.commitAsync(status);
-  }
+  const auto metadataPath=(selected.directory/"world_seed.txt").string();
+  log("worker_fixture_ready",SaveFile::verifyCheckpoint(selected.directory.string()));
+  {std::ofstream legacy(metadataPath);legacy<<"42\ncreative\n600\nTIME_CYCLE1 1200\n";}
+  auto workerEncoded=std::make_shared<std::atomic<bool>>(false);
+  restarted.pendingSaveStatus_=status;
+  restarted.pendingSave_=SaveFile::commitSnapshotAsync((selected.directory/"save.checkpoint").string(),
+   {[metadataPath,workerEncoded]{
+     *workerEncoded=true;
+     return SaveFile::write(metadataPath,std::ios::out,[](std::ofstream& f){f<<"42\nsurvival\n500\nTIME_CYCLE1 1200\n";return bool(f);});
+   }},status);
   restarted.pollSave(true);const auto damaged=snapshot(selected.directory);
+  log("worker_refuses_encoding_before_integrity_verified",!workerEncoded->load());
   log("worker_integrity_failure_classified",status->permanentFailure&&status->reason.find("world_seed.txt")!=std::string::npos&&!restarted.saveBlockedReason_.empty());
   for(int n=0;n<20;++n)log("permanent_failure_no_retry",!restarted.saveAll(n%2!=0)&&restarted.saveRetryAt_==0);
   restarted.timing_.lastSave=glfwGetTime()-20;restarted.updateSimulation(1.f/60);
@@ -268,7 +331,9 @@ int StabilityTest::run(int argc,char** argv){
  if(argc>1 && std::string(argv[1])=="--game") {
   Game g;char arg[]="audit";char* args[]={arg};if(!g.initialize(1,args))return 5;glfwHideWindow(g.window_);
   const auto selected=WorldLibrary::create("Game audit",42,GameMode::Survival,false);g.playSavedWorld(selected);if(!g.world_)return 6;
+  log("new_world_uses_latest_generator",g.world_->generationVersion()==LatestGeneratorVersion);
   g.player_->damage(7);g.player_->eat(-10);g.saveAll();g.returnToMainMenu();g.playSavedWorld(selected);log("actual_game_statistics_preserved",g.player_->health()==13&&g.player_->hunger()==10);
+  log("latest_generator_survives_game_reload",g.world_&&g.world_->generationVersion()==LatestGeneratorVersion);
   const auto cell=glm::ivec3(glm::floor(g.player_->position()));g.world_->setBlock(cell.x,300,cell.z,Block::Air);g.saveAll();g.world_->setBlock(cell.x,300,cell.z,Block::Stone);g.inventory_->add(Item::Diamond);g.player_->killByCommand();bool saved=g.saveAll();{World check(42,22);glm::vec3 pos;check.loadWorld((selected.directory/"voxel_world.vxw").string(),pos);check.generate(2,pos);Inventory inv;inv.load((selected.directory/"voxel_inventory.vxi").string(),42);log("dead_save_coherent",saved&&check.getBlock(cell.x,300,cell.z)==Block::Stone&&inv.count(Item::Diamond)==1);}
 
   g.player_->setCreativeMode(false);

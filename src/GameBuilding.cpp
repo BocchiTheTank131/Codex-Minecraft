@@ -151,7 +151,17 @@ bool Game::buildingUse(Item held,bool offhand){
  if(auto d=buildingDefinition(old);d && (!sneak || held==Item::None || itemToBlock(held)==Block::Air)) {
   auto p=blockProperties(old);
   if((d->shape==BuildingShape::Bed||d->shape==BuildingShape::Carpet||d->shape==BuildingShape::Candle) && (held==Item::RedFlower||held==Item::YellowFlower||held==Item::BoneMeal||(creativeMode_&&sneak&&held==Item::None))){
-   unsigned color=held==Item::None?(((p>>8)+1)&3):held==Item::RedFlower?0:held==Item::YellowFlower?1:2;set(target,blockState(old,(p&~768)|(color<<8)));if(d->shape==BuildingShape::Bed){auto mate=target+((p&16)?-buildingFacing(p):buildingFacing(p));if(buildingIsBed(get(mate)))set(mate,blockState(get(mate),(blockProperties(get(mate))&~768)|(color<<8)));}consume();return true;}
+   const int color=held==Item::None?(((p>>8)+1)&3):held==Item::RedFlower?0:held==Item::YellowFlower?1:2;
+   const auto dyed=[color](Block part){
+    return blockState(part,std::uint16_t((blockProperties(part)&~768)|(color<<8)));
+   };
+   set(target,dyed(old));
+   if(d->shape==BuildingShape::Bed){
+    const auto mate=target+((p&16)?-buildingFacing(p):buildingFacing(p));
+    const auto other=get(mate);
+    if(buildingIsBed(other))set(mate,dyed(other));
+   }
+   consume();return true;}
   if(automationBlock(old)&&blockType(old)!=Block::Hopper&&world_->automation.interact(*world_,target)){sounds_->playClick();return true;}
   switch(d->shape){
   case BuildingShape::Hopper:ui_.openChest(target);synchronizeCursorCapture();return true;

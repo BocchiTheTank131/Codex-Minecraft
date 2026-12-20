@@ -19,7 +19,7 @@ bool reservedControlKey(int key) {
 
 bool GameSettings::bindControl(ControlAction action, int key) {
     const int index = static_cast<int>(action);
-    if (index < 0 || index >= ControlActionCount || key < 0 ||
+    if (index < 0 || index >= ControlActionCount || key < GLFW_KEY_SPACE ||
         key > GLFW_KEY_LAST || reservedControlKey(key))
         return false;
     const int previous = controls[static_cast<std::size_t>(index)];
@@ -69,7 +69,7 @@ void GameSettings::clamp() {
     const ControlBindings defaults = defaultControlBindings();
     for (int index = 0; index < ControlActionCount; ++index) {
         int& key = controls[static_cast<std::size_t>(index)];
-        if (key < 0 || key > GLFW_KEY_LAST || reservedControlKey(key) ||
+        if (key < GLFW_KEY_SPACE || key > GLFW_KEY_LAST || reservedControlKey(key) ||
             used[static_cast<std::size_t>(key)]) {
             key = defaults[static_cast<std::size_t>(index)];
             if (used[static_cast<std::size_t>(key)]) {
@@ -136,15 +136,15 @@ bool GameSettings::load(const std::string& path) {
             if(key=="terrain_lod") terrainLod=parseInt(value);
             else if(key=="occlusion_culling") occlusionCulling=parseInt(value);
             else if(key=="terrain_memory_budget") terrainMemoryBudget=parseInt(value);
-            else if (key == "weather_cycle") weatherCycle = std::stoi(value)!=0;
+            else if (key == "weather_cycle") weatherCycle = parseInt(value)!=0;
             else if (key == "chunk_streaming_quality") chunkStreamingQuality = parseInt(value);
             else if (key == "weather_quality") weatherQuality = parseInt(value);
             else if (key == "precipitation_density") precipitationDensity = parseFloat(value);
-            else if (key == "snow_accumulation") snowAccumulation = std::stoi(value)!=0;
-            else if (key == "lightning_effects") lightningEffects = std::stoi(value)!=0;
+            else if (key == "snow_accumulation") snowAccumulation = parseInt(value)!=0;
+            else if (key == "lightning_effects") lightningEffects = parseInt(value)!=0;
             else if (key == "lightning_flash") lightningFlash = parseFloat(value);
-            else if (key == "weather_fog") weatherFog = std::stoi(value)!=0;
-            else if (key == "weather_wind") weatherWind = std::stoi(value)!=0;
+            else if (key == "weather_fog") weatherFog = parseInt(value)!=0;
+            else if (key == "weather_wind") weatherWind = parseInt(value)!=0;
             else if (key == "render_distance")
                 renderDistance = parseInt(value);
             else if (key == "simulation_distance")
@@ -168,7 +168,7 @@ bool GameSettings::load(const std::string& path) {
             else if (key == "anti_aliasing_samples")
                 antiAliasingSamples = parseInt(value);
             else if (key == "graphics_preset")
-                graphicsPreset = static_cast<GraphicsPreset>(std::stoi(value));
+                graphicsPreset = static_cast<GraphicsPreset>(parseInt(value));
             else if (key == "entity_distance")
                 entityDistance = parseInt(value);
             else if (key == "particle_percent")
@@ -178,22 +178,26 @@ bool GameSettings::load(const std::string& path) {
             else if (key == "frame_limit")
                 frameLimit = parseInt(value);
             else if (key == "fullscreen")
-                fullscreen = std::stoi(value) != 0;
+                fullscreen = parseInt(value) != 0;
             else if (key == "vsync")
-                vsync = std::stoi(value) != 0;
+                vsync = parseInt(value) != 0;
             else if(key=="ui_scale")uiScale=parseInt(value);
             else if(key=="interaction_hints")interactionHints=parseInt(value)!=0;
             else if(key=="placement_preview")placementPreview=parseInt(value)!=0;
             else if(key=="creative_favorites"||key=="creative_recent"){
-                auto& list=key=="creative_favorites"?creativeFavorites:creativeRecent;list.clear();std::istringstream ids(value);std::string id;
-                while(std::getline(ids,id,',')&&list.size()<std::size_t(Item::Count))if(!id.empty())list.push_back(parseInt(id));
+                std::vector<int> parsed;
+                std::istringstream ids(value);
+                std::string id;
+                while(std::getline(ids,id,',') && parsed.size()<std::size_t(Item::Count))
+                    if(!id.empty())parsed.push_back(parseInt(id));
+                (key=="creative_favorites"?creativeFavorites:creativeRecent).swap(parsed);
             }
             else if (key == "show_fps")
-                showFps = std::stoi(value) != 0;
+                showFps = parseInt(value) != 0;
             else if (key == "show_coordinates")
-                showCoordinates = std::stoi(value) != 0;
+                showCoordinates = parseInt(value) != 0;
             else if (key.rfind("key_", 0) == 0) {
-                const int index = std::stoi(key.substr(4));
+                const int index = parseInt(key.substr(4));
                 if (index >= 0 && index < ControlActionCount)
                     controls[static_cast<std::size_t>(index)] = parseInt(value);
             }

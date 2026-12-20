@@ -107,7 +107,7 @@ class VillageTest {
   SurvivalWorld mobs(991);SurvivalWorld::Animal a;a.type=SurvivalWorld::AnimalType::Villager;a.position={0,81,0};a.age=0;a.health=20;a.modelYaw=0;mobs.animals_.push_back(a);
   auto shapes=mobs.renderCuboids();check(shapes.size()>20,"dedicated_humanoid_details");
   for(auto p:shapes)check(p.instanced&&p.center.y-p.size.y*.5f>=80.99f&&p.center.y+p.size.y*.5f<82.66f,"humanoid_bounds_and_shared_batch");
-  check(mobs.targetedAnimal({0,82.45f,3},{0,0,-1},5)==0,"select_villager_at_head_height");check(mobs.targetedAnimal({0,81.9f,3},{0,0,-1},5)==0,"select_villager_at_torso_height");check(mobs.targetedAnimal({.7f,82.45f,3},{0,0,-1},5)<0,"reject_outside_humanoid_width");
+  check(mobs.targetedAnimal({0,82.45f,3},{0,0,-1},5).index==0,"select_villager_at_head_height");check(mobs.targetedAnimal({0,81.9f,3},{0,0,-1},5).index==0,"select_villager_at_torso_height");check(!mobs.targetedAnimal({.7f,82.45f,3},{0,0,-1},5).valid(),"reject_outside_humanoid_width");
   auto bound=mobs.mobOutline(0);check(bound.size==glm::vec3(.6f,1.6f,.6f),"upright_selection_outline");
   for(auto type:{SurvivalWorld::AnimalType::Pig,SurvivalWorld::AnimalType::Cow,SurvivalWorld::AnimalType::Sheep}){mobs.animals_[0].type=type;check(type==SurvivalWorld::AnimalType::Sheep?mobs.renderCuboids().size()==6:mobs.renderCuboids().size()>20,"authorized_livestock_models_and_unchanged_sheep");}
   for(unsigned job=0;job<4;++job){std::vector<RenderCuboid> parts;appendVillagerModel(parts,{0,0,0},1,0,0,0,1,job,0,false,false,0);check(parts.size()>20,"all_profession_variants");}
@@ -134,6 +134,14 @@ class VillageTest {
  #include "village_native.inc"
  #include "../village_benchmark.inc"
 public:
- static int run(int argc,char** argv){auto out=std::filesystem::absolute(argc>2?argv[2]:"village-validation");std::filesystem::create_directories(out);Game g;char app[]="VillageFixture";char* args[]={app};check(g.initialize(1,args),"initialize");glfwHideWindow(g.window_);if(std::string(argv[1])=="--village-atmosphere")atmosphere(g,out);else if(std::string(argv[1])=="--village-particle-stress")particleStress(g,out);else if(std::string(argv[1])=="--village-underwater")underwaterComparison(g,out);else if(std::string(argv[1])=="--village-visual")visual(g,out,argc,argv);else if(std::string(argv[1])=="--village-livestock")livestock(g,out);else if(std::string(argv[1])=="--village-endurance")endurance(g,out);else if(std::string(argv[1])=="--village-polish")polish(g,out);else if(std::string(argv[1])=="--village-residency")residency();else if(std::string(argv[1])=="--village-benchmark")benchmark(g,out,argc,argv);else if(std::string(argv[1])=="--village-route")route(g,out,argc>3?std::stoi(argv[3]):30,argc>4?std::stoi(argv[4]):8);else unit(out);g.saveOnExit_=false;g.shutdown();std::ofstream(out/"results.json")<<"{\"assertions\":"<<checks<<",\"passed\":true}\n";std::cout<<"Village checks passed: "<<checks<<std::endl;return 0;}
+ static int run(int argc,char** argv){
+  auto out=std::filesystem::absolute(argc>2?argv[2]:"village-validation");
+  std::filesystem::create_directories(out);
+  // The native cameras, village coordinates and benchmark reference use V24.
+  Game g;char app[]="VillageFixture", generator[]="--generator=24";char* args[]={app,generator};
+  check(g.initialize(2,args),"initialize");glfwHideWindow(g.window_);
+  if(std::string(argv[1])=="--village-atmosphere")atmosphere(g,out);else if(std::string(argv[1])=="--village-particle-stress")particleStress(g,out);else if(std::string(argv[1])=="--village-underwater")underwaterComparison(g,out);else if(std::string(argv[1])=="--village-visual")visual(g,out,argc,argv);else if(std::string(argv[1])=="--village-livestock")livestock(g,out);else if(std::string(argv[1])=="--village-endurance")endurance(g,out);else if(std::string(argv[1])=="--village-polish")polish(g,out);else if(std::string(argv[1])=="--village-residency")residency();else if(std::string(argv[1])=="--village-benchmark")benchmark(g,out,argc,argv);else if(std::string(argv[1])=="--village-route")route(g,out,argc>3?std::stoi(argv[3]):30,argc>4?std::stoi(argv[4]):8);else unit(out);
+  g.saveOnExit_=false;g.shutdown();std::ofstream(out/"results.json")<<"{\"assertions\":"<<checks<<",\"passed\":true}\n";std::cout<<"Village checks passed: "<<checks<<std::endl;return 0;
+ }
 };
 int runVillageTests(int argc,char** argv){return VillageTest::run(argc,argv);}

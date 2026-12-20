@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(VoxelFrontier VERSION 2.20.2 LANGUAGES C CXX)
+project(VoxelFrontier VERSION 2.20.3 LANGUAGES C CXX)
 set(VOXELFRONTIER_VERSION_SUFFIX "")
 set(VOXELFRONTIER_DISPLAY_VERSION "${PROJECT_VERSION}${VOXELFRONTIER_VERSION_SUFFIX}")
 
@@ -15,8 +15,8 @@ if(VOXEL_STANDALONE)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-# GLAD 0.1.36 predates CMake 4.x; retain its intended policy behavior.
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+# Use the supported CMake 4.x policy floor for the pinned GLAD and GLM projects.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -92,6 +92,7 @@ add_executable(VoxelFrontier
     src/EquipmentPreview.cpp
     src/EquipmentInput.cpp
     src/Survival.cpp
+    src/SurvivalCombat.cpp
     src/UndergroundStructures.cpp
     src/UndergroundWorld.cpp
     src/ExplorationLoot.cpp

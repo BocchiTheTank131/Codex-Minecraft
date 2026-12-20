@@ -19,5 +19,5 @@ struct ChunkStreamingDiagnostics {
     unsigned pageDeleteCalls=0,pageAllocations=0;
     float bufferAllocationMilliseconds=0,bufferUploadMilliseconds=0;
     int retiredChunks=0,lightingQueued=0;
-    std::uint64_t generated=0,meshed=0,staleMeshes=0;
+    std::uint64_t generated=0,meshed=0,staleMeshes=0,failedMeshes=0;
 };

@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -415,7 +416,7 @@ World::World(std::uint32_t seed, std::uint32_t generationVersion)
       weirdnessNoise_(seed ^ 0xe37219adU), ridgeNoise_(seed ^ 0x2f6b8053U),
       riverNoise_(seed ^ 0x7a316c5dU), aquiferNoise_(seed ^ 0xc45e1f09U),
       cheeseNoise_(seed ^ 0x91b37d65U), spaghettiNoise_(seed ^ 0x326fa1cbU),
-      noodleNoise_(seed ^ 0xf84c2069U), canyonCarver_(seed), structures_(seed), underground_(seed), underground20_(seed,20), underground21_(seed,21), underground23_(seed,21), underground24_(seed,24),
+      noodleNoise_(seed ^ 0xf84c2069U), canyonCarver_(seed), structures_(seed), underground_(seed), underground20_(seed,20), underground21_(seed,21), underground23_(seed,21), underground24_(seed,24), underground25_(seed,24),
       seed_(seed) {
     generationVersion_ = std::clamp(generationVersion, 1U, LatestGeneratorVersion);
     structures_.setGenerationVersion(generationVersion_);
@@ -423,18 +424,11 @@ World::World(std::uint32_t seed, std::uint32_t generationVersion)
     workerPlan_=streamingWorkerPlan(availableStreamingProcessors(),streamingQuality_);
     generationWorkerLimit_=workerPlan_.generation;
     meshWorkerLimit_=workerPlan_.mesh;
-    for(unsigned i=0;i<maximum.generation;++i) workers_.emplace_back(&World::workerLoop,this,i);
-    for(unsigned i=0;i<maximum.mesh;++i) meshWorkers_.emplace_back(&World::meshWorkerLoop,this,i);
+    startStreamingWorkers(maximum);
 }
 
 World::~World() {
-    stopping_ = true;
-    generationCv_.notify_all();
-    meshCv_.notify_all();
-    for (std::thread& worker : workers_)
-        if (worker.joinable())
-            worker.join();
-    for(auto& worker:meshWorkers_) if(worker.joinable()) worker.join();
+    stopStreamingWorkers();
     releaseRetiredTerrain(true);
     releaseTerrainPageDeletions(true);
 }
@@ -1914,9 +1908,9 @@ void World::generate(int renderDistance, const glm::vec3& initialPosition) {
         ++generationEpoch_;
         generationQueue_.clear();completedQueue_.clear();pendingKeys_.clear();
     }
-    ++meshEpoch_;
     {
         std::lock_guard<std::mutex> lock(meshMutex_);
+        ++meshEpoch_;
         meshQueue_.clear();
         completedMeshes_.clear();
         pendingMeshKeys_.clear();
@@ -1973,9 +1967,7 @@ void World::generate(int renderDistance, const glm::vec3& initialPosition) {
     }
     rebuildChunk(centerX, centerZ);
     streamCenter_ = {centerX, centerZ};streamCenterValid_=true;
-    generationLoadRadius_.store(
-        std::max(renderDistance_, simulationDistance_), std::memory_order_relaxed);
-    generationCenterKey_.store(chunkKey(centerX, centerZ), std::memory_order_relaxed);
+    discardObsoleteRequests(centerX, centerZ);
     requestChunksAround(centerX, centerZ);
 }
 
@@ -2021,6 +2013,8 @@ void World::discardObsoleteRequests(int centerX, int centerZ) {
         return std::int64_t(dx) * dx + std::int64_t(dz) * dz > maximumDistance * maximumDistance;
     };
     std::lock_guard<std::mutex> lock(generationMutex_);
+    generationCenter_ = {centerX, centerZ};
+    generationLoadRadius_ = maximumDistance - 1;
     generationQueue_.erase(
         std::remove_if(generationQueue_.begin(), generationQueue_.end(),
                        [&](const GenerationRequest& request) {
@@ -2046,25 +2040,29 @@ void World::requestChunksAround(int centerX, int centerZ) {
     constexpr std::size_t RefillThreshold = 64;
     if (requestRadius_ != std::max(renderDistance_, simulationDistance_))
         rebuildRequestOffsets();
+    if (nextRequestOffset_ == requestOffsets_.size())
+        return;
     {
         std::lock_guard<std::mutex> lock(generationMutex_);
         if (pendingKeys_.size() >= RefillThreshold)
             return;
+        const auto before = generationQueue_.size();
+        while (nextRequestOffset_ < requestOffsets_.size() &&
+               pendingKeys_.size() < MaxPendingChunks) {
+            const glm::ivec2 offset = requestOffsets_[nextRequestOffset_++];
+            const int x = centerX + offset.x;
+            const int z = centerZ + offset.y;
+            const std::int64_t key = chunkKey(x, z);
+            if (!findChunk(x, z) && pendingKeys_.insert(key).second)
+                generationQueue_.push_back({x, z, generationEpoch_.load()});
+        }
+        if (generationQueue_.size() == before)
+            return;
+        std::stable_sort(generationQueue_.begin(),generationQueue_.end(),[&](const auto& a,const auto& b) {
+            return streamingPriority(a.x-centerX,a.y-centerZ,streamingForward_)<
+                   streamingPriority(b.x-centerX,b.y-centerZ,streamingForward_);
+        });
     }
-    std::lock_guard<std::mutex> lock(generationMutex_);
-    while (nextRequestOffset_ < requestOffsets_.size() &&
-           pendingKeys_.size() < MaxPendingChunks) {
-        const glm::ivec2 offset = requestOffsets_[nextRequestOffset_++];
-        const int x = centerX + offset.x;
-        const int z = centerZ + offset.y;
-        const std::int64_t key = chunkKey(x, z);
-        if (!findChunk(x, z) && pendingKeys_.insert(key).second)
-            generationQueue_.push_back({x, z, generationEpoch_.load()});
-    }
-    std::stable_sort(generationQueue_.begin(),generationQueue_.end(),[&](const auto& a,const auto& b) {
-        return streamingPriority(a.x-centerX,a.y-centerZ,streamingForward_)<
-               streamingPriority(b.x-centerX,b.y-centerZ,streamingForward_);
-    });
     generationCv_.notify_all();
 }
 
@@ -2579,7 +2577,22 @@ void World::uploadCompletedMeshes(int budget) {
         }
         dirtySet_.erase(key);
         priorityDirtyKeys_.erase(key);
-        uploadMeshResult(result);
+        if (result.packingFailure) {
+            // Keep the previous GPU mesh and wait for a new revision. Packing
+            // rejects deterministic geometry errors, so retrying this input
+            // every frame would consume the queue without making progress.
+            const auto failures = ++streamingStats_.failedMeshes;
+            if (failures <= 4 || (failures & (failures - 1)) == 0) {
+                try {
+                    std::rethrow_exception(result.packingFailure);
+                } catch (const std::logic_error& error) {
+                    std::cerr << "Terrain mesh rejected at (" << result.x << ", " << result.z
+                              << "), total " << failures << ": " << error.what() << '\n';
+                }
+            }
+        } else {
+            uploadMeshResult(result);
+        }
         recycleMeshOutput(std::move(result));
         if(std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-started).count()>=streamingBudgetMilliseconds_) break;
     }
@@ -4406,7 +4419,8 @@ World::MeshOutput World::buildMesh(const MeshInput& input, MeshOutput result) {
                     for(int part=0;part<boxes.count;++part)for(int face=0;face<6;++face){
                         const auto& box=boxes.boxes[part];auto normal=FaceNormals[face];int axis=normal.x?0:normal.y?1:2;int A=(axis+1)%3,B=(axis+2)%3;const bool positive=normal[axis]>0;
                         const float plane=positive?box.maximum[axis]:box.minimum[axis];
-                        struct Rect {float a,b,A,B;};std::array<Rect,48> covers{};int nc=0;
+                        constexpr int maxCovers = 2 * BuildingBoxes::MaxBoxes - 1;
+                        struct Rect {float a,b,A,B;};std::array<Rect,maxCovers> covers;int nc=0;
                         auto cover=[&](BuildingBox other){const float boundary=positive?other.minimum[axis]:other.maximum[axis];
                             if(std::abs(boundary-plane)>.0001f || other.maximum[A]<=box.minimum[A] || other.minimum[A]>=box.maximum[A] || other.maximum[B]<=box.minimum[B] || other.minimum[B]>=box.maximum[B])return;
                             covers[nc++]={std::max(box.minimum[A],other.minimum[A]),std::max(box.minimum[B],other.minimum[B]),std::min(box.maximum[A],other.maximum[A]),std::min(box.maximum[B],other.maximum[B])};};
@@ -4414,7 +4428,7 @@ World::MeshOutput World::buildMesh(const MeshInput& input, MeshOutput result) {
                         if(std::abs(plane-(positive?1.f:0.f))<.0001f){Block neighbor=meshBlock(worldX+normal.x,y+normal.y,worldZ+normal.z);
                             if(occludesLight(neighbor)||matchingOcclusionGroup(block,neighbor)|| (buildingTransparent(block)&&buildingTransparent(neighbor) && blockType(block)==blockType(neighbor)) || (isBuilding(neighbor)&&!buildingTransparent(neighbor))){
                                 auto neighborBoxes=boxesFor(neighbor);for(int j=0;j<neighborBoxes.count;++j){auto other=neighborBoxes.boxes[j];other.minimum+=glm::vec3(normal);other.maximum+=glm::vec3(normal);cover(other);}}}
-                        std::array<float,98> cutsA{},cutsB{};int na=2,nb=2;cutsA[0]=box.minimum[A];cutsA[1]=box.maximum[A];cutsB[0]=box.minimum[B];cutsB[1]=box.maximum[B];
+                        std::array<float,2 + 2 * maxCovers> cutsA,cutsB;int na=2,nb=2;cutsA[0]=box.minimum[A];cutsA[1]=box.maximum[A];cutsB[0]=box.minimum[B];cutsB[1]=box.maximum[B];
                         for(int j=0;j<nc;++j){cutsA[na++]=covers[j].a;cutsA[na++]=covers[j].A;cutsB[nb++]=covers[j].b;cutsB[nb++]=covers[j].B;}
                         std::sort(cutsA.begin(),cutsA.begin()+na);std::sort(cutsB.begin(),cutsB.begin()+nb);na=int(std::unique(cutsA.begin(),cutsA.begin()+na)-cutsA.begin());nb=int(std::unique(cutsB.begin(),cutsB.begin()+nb)-cutsB.begin());
                         for(int a=0;a+1<na;++a)for(int b=0;b+1<nb;++b){float u=(cutsA[a]+cutsA[a+1])*.5f,v=(cutsB[b]+cutsB[b+1])*.5f;bool hidden=false;for(int j=0;j<nc;++j)if(u>covers[j].a && u<covers[j].A && v>covers[j].b && v<covers[j].B){hidden=true;break;}if(hidden)continue;
@@ -4425,7 +4439,7 @@ World::MeshOutput World::buildMesh(const MeshInput& input, MeshOutput result) {
                                 // Bed artwork is authored facing north. Sample in the
                                 // bed's unrotated local frame so its pillow follows
                                 // the placed head instead of staying on world north.
-                                if(blockType(block)==Block::Bed && face==2)for(unsigned turn=0;turn<(blockProperties(block)&3);++turn)uv={uv.y,1-uv.x};
+                                if(blockType(block)==Block::Bed && face==2)for(unsigned turn=0;turn<(blockProperties(block)&3U);++turn)uv={uv.y,1-uv.x};
                                 if(blockType(block)==Block::Painting && (blockProperties(block)&32)){if((blockProperties(block)&3)>=2)uv.x=1-uv.x;uv.x=(uv.x+((blockProperties(block)&16)?1.f:0.f))*.5f;}vertices.push_back({origin+point,uv,glm::vec3(normal),sunlight,emitted,cornerAo[index],VoxelMaterial(float(tile))});}
                         }
                     }
@@ -5070,7 +5084,7 @@ bool World::retainBuildingDrops(const glm::vec3& position,const std::vector<Item
     for(const auto& s:stacks)buildingDrops_.emplace_back(position,s);
     return true;
 }
-void World::refreshBuildingConnections(int cx,int cz){for(int z=cz-1;z<=cz+1;++z)for(int x=cx-1;x<=cx+1;++x){auto* c=findChunk(x,z);if(!c)continue;for(auto index:c->buildingCells){glm::ivec3 p(x*16+int(index%16),c->minimumY+int(index/256),z*16+int((index/16)%16));auto b=getBlock(p.x,p.y,p.z),connected=buildingConnectedState(*this,p,b);auto definition=buildingDefinition(b);if(b!=connected)setBlockInternal(p.x,p.y,p.z,connected,true,false);}}}
+void World::refreshBuildingConnections(int cx,int cz){for(int z=cz-1;z<=cz+1;++z)for(int x=cx-1;x<=cx+1;++x){auto* c=findChunk(x,z);if(!c)continue;for(auto index:c->buildingCells){glm::ivec3 p(x*16+int(index%16),c->minimumY+int(index/256),z*16+int((index/16)%16));auto b=getBlock(p.x,p.y,p.z),connected=buildingConnectedState(*this,p,b);if(b!=connected)setBlockInternal(p.x,p.y,p.z,connected,true,false);}}}
 
 std::optional<glm::vec3> World::findBedSpawn(const glm::ivec3& foot,bool generateMissing) const {
  // At most four columns of chunks, only on a real respawn. Never change terrain.

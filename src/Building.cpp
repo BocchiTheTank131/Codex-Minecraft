@@ -121,7 +121,7 @@ Block buildingConnectedState(const World& w,const glm::ivec3& pos,Block b){auto 
   else if(matches(back) && ((blockProperties(back)&3)&1)!=(f&1)){int turn=((blockProperties(back)&3)-f+4)%4;p|=(turn==3?1:2)<<4;}}
  return blockState(blockType(b),p);}
 Block buildingPlacement(Block b,const glm::vec3& look,const glm::ivec3& normal,const glm::vec3& hit){auto d=buildingDefinition(b);if(!d)return b;int f=std::abs(look.x)>std::abs(look.z)?(look.x>0?1:3):(look.z>0?2:0);unsigned p=0;
- if(automationBlock(b)){p=(blockType(b)==Block::PowerWire||blockType(b)==Block::PowerLamp||blockType(b)==Block::DaylightSensor)?0:f;if(blockType(b)==Block::Hopper){p=normal.y?4:((normal.x>0?3:normal.x<0?1:normal.z>0?0:2));}else if(d->shape==BuildingShape::Piston){if(std::abs(look.y)>.7f)p=4|(look.y>0?1:0);else p=(f+2)&3;}return blockState(b,p);}
+ if(automationBlock(b)){p=(blockType(b)==Block::PowerWire||blockType(b)==Block::PowerLamp||blockType(b)==Block::DaylightSensor)?0:f;if(blockType(b)==Block::Hopper){p=normal.y?4:((normal.x>0?3:normal.x<0?1:normal.z>0?0:2));}else if(d->shape==BuildingShape::Piston){if(std::abs(look.y)>.7f)p=4|(look.y>0?1:0);else p=(f+2)&3;}return blockState(b,std::uint16_t(p));}
  switch(d->shape){case BuildingShape::Stairs:case BuildingShape::Trapdoor:p=d->shape==BuildingShape::Stairs?(f+2)&3:f;if(normal.y<0||(normal.y==0 && hit.y-std::floor(hit.y)>.5f))p|=4;break;
  case BuildingShape::Slab:if(normal.y<0||(normal.y==0 && hit.y-std::floor(hit.y)>.5f))p=4;break;
  case BuildingShape::Lantern:p=normal.y<0?4:0;break;
